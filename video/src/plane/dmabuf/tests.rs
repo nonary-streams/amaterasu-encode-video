@@ -1,3 +1,4 @@
+mod frame_trace;
 use super::*;
 
 #[test]
@@ -833,6 +834,14 @@ unsafe extern "C" fn invoke_lifecycle_runtime(
             };
             Response::NativeBound { binding, address }
         }
+        Command::NotifyWorkReady {} => {
+            fixture
+                .harness
+                .lifecycle_events
+                .borrow_mut()
+                .push("output_ready");
+            Response::Ok
+        }
         Command::NativeRelease { binding } => {
             let event = match binding {
                 1 => "encoder_release",
@@ -1419,7 +1428,7 @@ fn timed_capture_api(harness: &Harness) -> CaptureApiV1_12 {
 }
 
 #[test]
-fn native_plane_reports_the_provider_start_only_when_the_provider_supplies_it() {
+fn native_plane_preserves_provider_timing_and_traces_submission_before_immediate_output() {
     use crate::plane::{NativePlane, Plane};
     use amaterasu_module_sdk::RuntimeClient;
     use std::sync::{Arc, Mutex};
@@ -1429,7 +1438,8 @@ fn native_plane_reports_the_provider_start_only_when_the_provider_supplies_it() 
         let harness = Harness::default();
         let timed_capture = timed_capture_api(&harness);
         let legacy_capture = leased_capture_api(&harness);
-        let encoder = leased_encoder_api(&harness);
+        let mut encoder = leased_encoder_api(&harness);
+        encoder.receive = frame_trace::immediate_packet;
         let fixture = RuntimeFixture {
             harness: &harness,
             capture: if timed {
@@ -1449,7 +1459,11 @@ fn native_plane_reports_the_provider_start_only_when_the_provider_supplies_it() 
                 invoke: invoke_lifecycle_runtime,
             })
         };
+        let records = frame_trace::Records::default();
+        // SAFETY: the plane and queue both drop before the recorder.
+        let trace = unsafe { frame_trace::tracer(&records) };
         let queues = Arc::new(Mutex::new(crate::queue::Queues::default()));
+        queues.lock().unwrap().trace_frames(trace);
         queues.lock().unwrap().open(1, "amaterasu.stream", 0);
         // The pipeline's provisional start for video sequence 9.
         queues.lock().unwrap().start_processing(1, 9, 9_000);
@@ -1463,7 +1477,8 @@ fn native_plane_reports_the_provider_start_only_when_the_provider_supplies_it() 
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_frame_trace(trace);
         let config = configuration();
         let progress = plane.pump(pump(&config, true, false)).unwrap();
         assert!(progress.submitted);
@@ -1471,6 +1486,28 @@ fn native_plane_reports_the_provider_start_only_when_the_provider_supplies_it() 
         assert_eq!(
             queues.lock().unwrap().processing_start(1, 9),
             Some(if timed { 4_000 } else { 9_000 })
+        );
+        use amaterasu_module_sdk::trace::{flow_id, names};
+        let flow = flow_id(1, 9);
+        assert_eq!(
+            *records.lock().unwrap(),
+            [
+                (flow, names::VIDEO_CAPTURE_STARTED),
+                (flow, names::VIDEO_ENCODER_SUBMITTED),
+                (flow, names::VIDEO_PACKET_QUEUED),
+            ]
+        );
+        assert_eq!(
+            harness
+                .lifecycle_events
+                .borrow()
+                .iter()
+                .filter(|event| **event == "output_ready")
+                .count(),
+            usize::from(cfg!(all(
+                feature = "submitted-extensions",
+                not(feature = "test-support")
+            )))
         );
         drop(plane);
     }

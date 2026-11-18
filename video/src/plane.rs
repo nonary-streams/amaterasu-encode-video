@@ -284,6 +284,8 @@ pub trait Plane {
 }
 
 pub struct NativePlane {
+    frame_trace: Option<crate::frame_trace::FrameTrace>,
+    output_notifier: Option<amaterasu_module_sdk::WorkNotifier>,
     require_frame_lease: bool,
     resource_processor: Option<resource_processor::Processor>,
     // Destroy downstream bindings before their source bindings. Drop first
@@ -318,6 +320,11 @@ pub struct NativePlane {
 }
 
 impl NativePlane {
+    pub fn with_frame_trace(mut self, trace: crate::frame_trace::FrameTrace) -> Self {
+        self.frame_trace = Some(trace);
+        self
+    }
+
     pub fn with_resource_processor(
         mut self,
         runtime: &RuntimeClient,
@@ -460,6 +467,13 @@ impl NativePlane {
                 resource_consumers.insert(control.clone(), binding);
             }
             Ok(Self {
+                frame_trace: None,
+                // The inline module already runs on the consumer's host pass.
+                output_notifier: cfg!(all(
+                    feature = "submitted-extensions",
+                    not(feature = "test-support")
+                ))
+                .then(|| runtime.work_notifier()),
                 require_frame_lease: false,
                 resource_processor: None,
                 resource_consumers,
@@ -1032,7 +1046,9 @@ impl Plane for NativePlane {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err("queue_failed"),
         };
+        let was_readable = queues.has_output(video);
         let result = unsafe { source.pump(api, &mut queues, force_idr) };
+        let became_readable = !was_readable && queues.has_output(video);
         // SAFETY: the same authenticated typed binding and source session are
         // live. Optional telemetry failure cannot stop or consume media output.
         let timing =
@@ -1040,6 +1056,10 @@ impl Plane for NativePlane {
                 .ok()
                 .flatten();
         queues.observe_encode_timing(video, service, source.session(), timing);
+        drop(queues);
+        if became_readable && let Some(notifier) = &self.output_notifier {
+            notifier.notify();
+        }
         result
     }
     fn drain_source(&mut self, video: u64) -> Result<bool, &'static str> {
@@ -1210,6 +1230,23 @@ impl Plane for NativePlane {
     }
 
     fn pump(&mut self, input: Pump<'_>) -> Result<Progress, &'static str> {
+        // Some encoders return this frame's bytes in the same pump. Record
+        // acceptance before polling output, while the consumer cannot see it yet.
+        let capture_started = self
+            .frame_trace
+            .filter(|_| input.capture_due || input.repeat_due)
+            .map(|trace| (trace, trace.now()));
+        let record_submission = |progress: &Progress| {
+            if progress.submitted
+                && let Some((trace, started)) = capture_started
+            {
+                trace.submitted(
+                    input.video,
+                    progress.submitted_source_sequence.unwrap_or(input.sequence),
+                    started,
+                );
+            }
+        };
         if let Some(binding) = &self.gpu_processor
             && !self.gpu_bypassed.contains(&input.video)
             && let Some(metadata) = frame_processor::hdr_metadata(binding, input.video)?
@@ -1257,6 +1294,7 @@ impl Plane for NativePlane {
         }
         if processing {
             let progress = self.deliver_processed(&input)?;
+            record_submission(&progress);
             let Some(binding) = self.encoders.get(&self.active_encoder) else {
                 // A resource-consumer encoder publishes its own units through
                 // its source session, exactly as for unprocessed frames.
@@ -1292,12 +1330,14 @@ impl Plane for NativePlane {
             }
             .map_err(|_| "encoder_interface")?;
             let progress = processor.pump(capture, encoder, &input)?;
+            record_submission(&progress);
             self.adopt_provider_processing_start(&input, &progress);
             return self.receive_packets(encoder, &input, progress);
         }
         // SAFETY: configured services promise these layouts; bindings remain live.
         if input.frame_path == FramePath::Generic {
             let progress = self.deliver_generic(&input)?;
+            record_submission(&progress);
             if input.configuration.extension_profile.is_some() {
                 self.pump_source(input.video, input.encoder, false)?;
                 return Ok(progress);
@@ -1317,6 +1357,7 @@ impl Plane for NativePlane {
                 return Err("processor_requires_cpu");
             }
             let progress = self.deliver_dmabuf(&input)?;
+            record_submission(&progress);
             self.adopt_provider_processing_start(&input, &progress);
             let encoder_api = unsafe {
                 self.encoders
@@ -1422,6 +1463,7 @@ impl Plane for NativePlane {
         } else {
             progress
         };
+        record_submission(&progress);
         self.receive_packets(encoder_api, &input, progress)
     }
 
@@ -1802,6 +1844,11 @@ impl NativePlane {
     ) -> Result<Progress, &'static str> {
         let received =
             encoder_output::receive(encoder_api, input.encoder, input.video, &self.queues)?;
+        if received.became_readable
+            && let Some(notifier) = &self.output_notifier
+        {
+            notifier.notify();
+        }
         progress.encoder_poll_us = received.encoder_poll_us;
         progress.transport_admission_us = received.admission_us;
         progress.transport_admission_count = received.packets;

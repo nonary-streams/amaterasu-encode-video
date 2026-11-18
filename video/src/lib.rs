@@ -85,6 +85,7 @@ impl ManagedModule for Video {
                     &runtime,
                     &settings.resolved_source_preflight_routes(),
                 )
+                .with_frame_trace(frame_trace)
                 .with_required_frame_leases(settings.require_frame_lease)
                 .with_gpu_processor_opt_in(settings.gpu_processor_opt_in)
                 .with_processing_frame_settings(settings.processing_frame_settings.clone()),
@@ -100,7 +101,6 @@ impl ManagedModule for Video {
             format!("{:016x}", u64::from_le_bytes(random)),
             queues.clone(),
         );
-        pipeline.trace_frames(frame_trace);
         pipeline.enable_stream_issue_reports();
         let unit_factory = unit_service
             .as_ref()

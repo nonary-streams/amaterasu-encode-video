@@ -25,6 +25,7 @@ pub(super) struct Received {
     /// `packets` times preserves the total.
     pub admission_us: u64,
     pub packets: u64,
+    pub became_readable: bool,
 }
 
 struct Destination<'a> {
@@ -33,6 +34,7 @@ struct Destination<'a> {
     admission_us_total: u64,
     deliveries: u64,
     accepted: u64,
+    became_readable: bool,
     end_of_stream: bool,
 }
 
@@ -47,8 +49,11 @@ unsafe extern "C" fn queue_packet(context: *mut c_void, packet: *const EncodedPa
     let started = Instant::now();
     destination.deliveries = destination.deliveries.saturating_add(1);
     let status = if let Ok(mut queues) = destination.queues.try_lock() {
+        let was_readable = queues.has_output(destination.video);
         // SAFETY: packet bytes remain borrowed until this callback returns.
-        unsafe { queues.push(destination.video, packet) }
+        let status = unsafe { queues.push(destination.video, packet) };
+        destination.became_readable |= !was_readable && status == STATUS_OK;
+        status
     } else {
         MEDIA_BUSY
     };
@@ -77,6 +82,7 @@ pub(super) fn receive(
         admission_us_total: 0,
         deliveries: 0,
         accepted: 0,
+        became_readable: false,
         end_of_stream: false,
     };
     let sink = PacketSink {
@@ -104,6 +110,7 @@ pub(super) fn receive(
             .checked_div(destination.deliveries)
             .unwrap_or(0),
         packets: destination.deliveries,
+        became_readable: destination.became_readable,
     })
 }
 
@@ -222,6 +229,7 @@ mod tests {
         let api = api(&mut encoder);
         let queues = queues();
         let received = receive(&api, 7, 1, &queues).unwrap();
+        assert!(received.became_readable);
         assert_eq!(received.packets, 3);
         assert_eq!(queued(&queues), [1, 2, 3]);
         assert_eq!(encoder.calls, 4, "one empty check ends the drain");
@@ -236,6 +244,7 @@ mod tests {
         assert_eq!(encoder.calls, 4, "the budget bounds one pump");
         // The full stream queue rejects the next packet; the encoder keeps it.
         let rejected = receive(&api, 7, 1, &queues).unwrap();
+        assert!(!rejected.became_readable);
         assert_eq!(rejected.packets, 1);
         assert_eq!(encoder.ready.len(), 2);
         assert_eq!(queued(&queues), [1, 2, 3, 4]);

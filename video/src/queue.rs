@@ -682,6 +682,16 @@ impl Queues {
         STATUS_OK
     }
 
+    pub fn has_output(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|stream| {
+            !stream.packets.is_empty()
+                || stream
+                    .negotiated
+                    .as_ref()
+                    .is_some_and(|queue| !queue.ready.is_empty())
+        })
+    }
+
     pub fn take_timing(&mut self, id: u64) -> Option<serde_json::Value> {
         let stream = self.streams.get_mut(&id)?;
         let wait = std::mem::take(&mut stream.queue_wait_us);
@@ -1185,8 +1195,10 @@ mod tests {
         // SAFETY: the descriptor and bytes remain live throughout the synchronous copies.
         assert_eq!(unsafe { queues.push_unit_chunk(1, &chunk) }, STATUS_OK);
         assert_eq!(queues.startup_frame_ready("alice", 1), Ok(false));
+        assert!(!queues.has_output(1));
         chunk.flags = ENCODER_CHUNK_ACCESS_UNIT_END | ENCODER_CHUNK_KEYFRAME;
         assert_eq!(unsafe { queues.push_unit_chunk(1, &chunk) }, STATUS_OK);
+        assert!(queues.has_output(1));
         assert_eq!(queues.startup_frame_ready("alice", 1), Ok(true));
         assert_eq!(queues.startup_frame_ready("bob", 1), Err(MEDIA_CLOSED));
     }
