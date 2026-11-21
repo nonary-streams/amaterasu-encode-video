@@ -18,8 +18,11 @@ static int memory_type(const VkPhysicalDeviceMemoryProperties *memory,uint32_t b
     for (uint32_t i=0;i<memory->memoryTypeCount;i++) if ((bits&(1u<<i)) && (memory->memoryTypes[i].propertyFlags&required)==required) return (int)i;
     return -1;
 }
-int am_pyrowave_test_decode16(const struct am_pyrowave_test_decoder_api *api,void *pyro_device,const uint8_t *records,size_t records_size,uint32_t width,uint32_t height,uint16_t *output,size_t output_len) {
-    if (!api || !pyro_device || !records || records_size<4 || !output || !width || !height || output_len!=(size_t)width*height*3/2) return -1;
+int am_pyrowave_test_decode16(const struct am_pyrowave_test_decoder_api *api,void *pyro_device,const uint8_t *records,size_t records_size,uint32_t width,uint32_t height,bool full_chroma,uint16_t *output,size_t output_len) {
+    uint32_t chroma_width = full_chroma ? width : width / 2;
+    uint32_t chroma_height = full_chroma ? height : height / 2;
+    size_t samples = (size_t)width * height + 2 * (size_t)chroma_width * chroma_height;
+    if (!api || !pyro_device || !records || records_size<4 || !output || !width || !height || output_len!=samples) return -1;
     int result=-1;
     void *loader=dlopen("libvulkan.so.1",RTLD_NOW|RTLD_LOCAL);
     if (!loader) return -1;
@@ -57,7 +60,7 @@ int am_pyrowave_test_decode16(const struct am_pyrowave_test_decoder_api *api,voi
     VkImageMemoryBarrier barriers[3];memset(barriers,0,sizeof(barriers));
     pyrowave_gpu_buffers targets;memset(&targets,0,sizeof(targets));
     for (uint32_t i=0;i<3;i++) {
-        uint32_t w=i?width/2:width,h=i?height/2:height;
+        uint32_t w = i ? chroma_width : width, h = i ? chroma_height : height;
         VkImageCreateInfo image_info={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,.format=VK_FORMAT_R16_UNORM,.extent={w,h,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
         if (vkCreateImage(device,&image_info,NULL,&images[i])!=VK_SUCCESS) goto cleanup;
         VkMemoryRequirements requirements;vkGetImageMemoryRequirements(device,images[i],&requirements);
@@ -73,7 +76,7 @@ int am_pyrowave_test_decode16(const struct am_pyrowave_test_decoder_api *api,voi
     if(vkBeginCommandBuffer(command,&begin)!=VK_SUCCESS) goto cleanup;
     vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,NULL,0,NULL,3,barriers);
     if(vkEndCommandBuffer(command)!=VK_SUCCESS || vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)!=VK_SUCCESS || vkQueueWaitIdle(queue)!=VK_SUCCESS) goto cleanup;
-    pyrowave_decoder_create_info decoder_info={.device=pyro_device,.width=(int)width,.height=(int)height,.chroma=PYROWAVE_CHROMA_SUBSAMPLING_420};
+    pyrowave_decoder_create_info decoder_info={.device=pyro_device,.width=(int)width,.height=(int)height,.chroma=full_chroma ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420};
     if(api->create(&decoder_info,&decoder)!=PYROWAVE_SUCCESS) goto cleanup;
     uint32_t packet_count=(uint32_t)records[0]|((uint32_t)records[1]<<8)|((uint32_t)records[2]<<16)|((uint32_t)records[3]<<24);
     size_t offset=4;
@@ -98,7 +101,7 @@ int am_pyrowave_test_decode16(const struct am_pyrowave_test_decoder_api *api,voi
     vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,3,barriers);
     VkDeviceSize destination=0;
     for(uint32_t i=0;i<3;i++) {
-        uint32_t w=i?width/2:width,h=i?height/2:height;
+        uint32_t w = i ? chroma_width : width, h = i ? chroma_height : height;
         VkBufferImageCopy copy={.bufferOffset=destination,.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={w,h,1}};
         vkCmdCopyImageToBuffer(command,images[i],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&copy);
         destination+=(VkDeviceSize)w*h*sizeof(uint16_t);

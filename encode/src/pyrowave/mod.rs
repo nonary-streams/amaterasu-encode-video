@@ -29,6 +29,23 @@ pub struct Settings {
     pub gpu_only: bool,
     #[serde(default)]
     pub transport_enabled: bool,
+    /// The signed launch composition also includes both 4:4:4 profiles.
+    #[serde(default)]
+    pub transport_yuv444: bool,
+}
+
+impl Settings {
+    fn transport_codec_modes(&self) -> Option<u32> {
+        const PYROWAVE_YUV420: u32 = 0x0280_0000;
+        const PYROWAVE_YUV444: u32 = 0x0500_0000;
+        let full_chroma = if self.transport_yuv444 {
+            PYROWAVE_YUV444
+        } else {
+            0
+        };
+        self.transport_enabled
+            .then_some(PYROWAVE_YUV420 | full_chroma)
+    }
 }
 
 fn gpu_default() -> bool {
@@ -38,7 +55,7 @@ fn gpu_default() -> bool {
 pub struct Plugin {
     shared: session::Shared,
     _registration: Box<native::Registration>,
-    transport_enabled: bool,
+    transport_codec_modes: Option<u32>,
     _framing: Box<amaterasu_module_sdk::video_framing::Factory<framing::Framer>>,
 }
 impl Plugin {
@@ -46,7 +63,7 @@ impl Plugin {
         if !settings.library_path.is_absolute() {
             return Err("PyroWave requires a trusted absolute library path".into());
         }
-        let transport_enabled = settings.transport_enabled;
+        let transport_codec_modes = settings.transport_codec_modes();
         let selected = if settings.gpu_only {
             #[cfg(feature = "pyrowave-gpu")]
             {
@@ -89,14 +106,14 @@ impl Plugin {
             amaterasu_module_sdk::video_framing::register(runtime, FRAMING_SERVICE, &framing)
         }?;
         Ok(Self {
-            transport_enabled,
+            transport_codec_modes,
             _framing: framing,
             shared,
             _registration: registration,
         })
     }
-    pub fn transport_enabled(&self) -> bool {
-        self.transport_enabled
+    pub fn transport_codec_modes(&self) -> Option<u32> {
+        self.transport_codec_modes
     }
     pub fn control(
         &self,

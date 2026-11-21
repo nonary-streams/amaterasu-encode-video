@@ -1,7 +1,7 @@
 //! The pinned PyroWave 0.6 C ABI. Vulkan objects never cross the plugin boundary.
 use super::color::OutputColor;
-#[cfg(feature = "pyrowave-gpu")]
 use super::session::Configuration;
+use amaterasu_module_sdk::ChromaSampling;
 use libloading::Library;
 use std::{
     ffi::c_void,
@@ -167,16 +167,19 @@ impl Runtime {
     pub fn begin_probe(&self) -> Result<std::sync::MutexGuard<'_, ()>, &'static str> {
         self.probe.try_lock().map_err(|_| "pyrowave_probe_busy")
     }
-    pub fn encoder(self: &Arc<Self>, width: u32, height: u32) -> Result<Encoder, &'static str> {
+    pub fn encoder(
+        self: &Arc<Self>,
+        configuration: &Configuration,
+    ) -> Result<Encoder, &'static str> {
         let device = self
             .device
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let info = EncoderInfo {
             device: *device,
-            width: width as i32,
-            height: height as i32,
-            chroma: 0,
+            width: configuration.width as i32,
+            height: configuration.height as i32,
+            chroma: i32::from(configuration.chroma_sampling == ChromaSampling::Yuv444),
         };
         let mut handle = ptr::null_mut();
         // SAFETY: device and info are valid through this synchronous call. The
@@ -563,9 +566,10 @@ impl Runtime {
     pub(super) fn decode16(
         &self,
         records: &[u8],
-        width: u32,
-        height: u32,
+        configuration: &Configuration,
     ) -> Result<Vec<u16>, &'static str> {
+        let (width, height) = (configuration.width, configuration.height);
+        let full_chroma = configuration.chroma_sampling == ChromaSampling::Yuv444;
         #[repr(C)]
         struct DecoderApi {
             get_handles: unsafe extern "C" fn(),
@@ -583,6 +587,7 @@ impl Runtime {
                 size: usize,
                 width: u32,
                 height: u32,
+                full_chroma: bool,
                 output: *mut u16,
                 output_len: usize,
             ) -> i32;
@@ -607,7 +612,13 @@ impl Runtime {
             decode: symbol!("pyrowave_decoder_decode_gpu_buffer"),
             destroy: symbol!("pyrowave_decoder_destroy"),
         };
-        let mut output = vec![0u16; (width * height * 3 / 2) as usize];
+        let plane_samples = (width * height) as usize;
+        let output_samples = if full_chroma {
+            plane_samples * 3
+        } else {
+            plane_samples * 3 / 2
+        };
+        let mut output = vec![0u16; output_samples];
         // SAFETY: C uses the pinned device/API and writes the bounded output.
         // GPU readback is confined to this independently decoded test output.
         if unsafe {
@@ -618,6 +629,7 @@ impl Runtime {
                 records.len(),
                 width,
                 height,
+                full_chroma,
                 output.as_mut_ptr(),
                 output.len(),
             )

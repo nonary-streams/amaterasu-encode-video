@@ -12,6 +12,7 @@ use std::{
 
 pub(super) fn configuration() -> session::Configuration {
     session::Configuration {
+        chroma_sampling: Default::default(),
         profile: session::Profile::Sdr8,
         color_mode: None,
         width: 64,

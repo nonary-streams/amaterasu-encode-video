@@ -5,6 +5,7 @@ use super::{
 };
 use amaterasu_media::*;
 use amaterasu_module_sdk::{
+    ChromaSampling,
     abi::*,
     encode::{self, EncoderProvider, FormatId, OutputQueue, SessionMode},
     media::BorrowedResourceFrame,
@@ -71,6 +72,8 @@ pub struct Configuration {
     pub profile: Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_mode: Option<ColorMode>,
+    #[serde(default, skip_serializing_if = "ChromaSampling::is_default")]
+    pub chroma_sampling: ChromaSampling,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -258,7 +261,10 @@ impl State {
         };
         profiles
             .into_iter()
-            .map(|profile| {
+            .flat_map(|profile| {
+                [ChromaSampling::Yuv420, ChromaSampling::Yuv444].map(|sampling| (profile, sampling))
+            })
+            .map(|(profile, sampling)| {
                 json!({
                     "name": "PyroWave",
                     "profile": profile,
@@ -267,12 +273,14 @@ impl State {
                     "options_schema": format_json(OPTIONS),
                     "bitstream": "186f0393",
                     "bit_depth": if profile.ten_bit() { 10 } else { 8 },
-                    "chroma": "420",
+                    "chroma": if sampling == ChromaSampling::Yuv444 { "444" } else { "420" },
                     "range": "full", // Default for callers without a negotiated color mode.
                     "ranges": ["limited", "full"],
                     "matrix": if profile.hdr() { "bt2020_ncl" } else { "bt709" },
                     "inputs": if self.runtime.gpu_only() {
                         vec!["dmabuf"]
+                    } else if sampling == ChromaSampling::Yuv444 {
+                        vec!["cpu_bgra8"]
                     } else {
                         vec!["cpu_bgra8", "cpu_nv12"]
                     },
@@ -311,9 +319,7 @@ impl State {
         {
             return Err("session_limit");
         }
-        let encoder = self
-            .runtime
-            .encoder(configuration.width, configuration.height)?;
+        let encoder = self.runtime.encoder(&configuration)?;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or("session_limit")?;
         let session = Session {
@@ -394,22 +400,25 @@ fn probe(runtime: &Arc<Runtime>, configuration: &Configuration) -> Result<(), &'
                 .filter(|gpu| !gpu_input_offers(gpu, configuration).is_empty())
                 .map(|_| ())
                 .ok_or("pyrowave_gpu_format_unavailable")?;
-            let mut encoder = runtime.encoder(configuration.width, configuration.height)?;
+            let mut encoder = runtime.encoder(configuration)?;
             return encoder.probe_gpu(configuration);
         }
     }
-    if configuration.profile.hdr() {
+    if configuration.profile.ten_bit() {
         return Err("pyrowave_hdr_requires_gpu");
     }
-    let mut encoder = runtime.encoder(configuration.width, configuration.height)?;
-    let pixels = vec![128; (configuration.width * configuration.height * 3 / 2) as usize];
-    let buffer = nv12(
-        &pixels,
-        configuration.width,
-        configuration.height,
-        configuration.width,
-    );
-    // SAFETY: owned NV12 planes remain readable through synchronous encoding.
+    let area = (configuration.width * configuration.height) as usize;
+    let pixels;
+    let (width, height) = (configuration.width, configuration.height);
+    let buffer = if configuration.chroma_sampling == ChromaSampling::Yuv444 {
+        pixels = vec![128; area * 3];
+        yuv444(&pixels, width, height, width)
+    } else {
+        pixels = vec![128; area * 3 / 2];
+        nv12(&pixels, width, height, width)
+    };
+    let mut encoder = runtime.encoder(configuration)?;
+    // SAFETY: owned planes remain readable through synchronous encoding.
     unsafe {
         encoder.encode(
             &buffer,
@@ -617,7 +626,24 @@ impl Session {
             return Err("pyrowave_invalid_cpu_format");
         }
         let converted;
-        let (pixels, stride) = if format == PIXEL_BGRA8 {
+        let buffer = if configuration.chroma_sampling == ChromaSampling::Yuv444 {
+            if format != PIXEL_BGRA8 {
+                return Err("pyrowave_invalid_cpu_format");
+            }
+            converted = super::input::bgra_to_yuv444(
+                cpu.pixels(),
+                configuration.width,
+                configuration.height,
+                cpu.descriptor().stride,
+                configuration.output_color(),
+            );
+            yuv444(
+                &converted,
+                configuration.width,
+                configuration.height,
+                configuration.width,
+            )
+        } else if format == PIXEL_BGRA8 {
             converted = super::input::bgra_to_nv12(
                 cpu.pixels(),
                 configuration.width,
@@ -625,11 +651,20 @@ impl Session {
                 cpu.descriptor().stride,
                 configuration.output_color(),
             );
-            (converted.as_slice(), configuration.width)
+            nv12(
+                &converted,
+                configuration.width,
+                configuration.height,
+                configuration.width,
+            )
         } else {
-            (cpu.pixels(), cpu.descriptor().stride)
+            nv12(
+                cpu.pixels(),
+                configuration.width,
+                configuration.height,
+                cpu.descriptor().stride,
+            )
         };
-        let buffer = nv12(pixels, configuration.width, configuration.height, stride);
         // SAFETY: both the copied CPU planes and any conversion remain owned
         // until native upload finishes. No capture pointer reaches the GPU.
         unsafe {
@@ -691,10 +726,11 @@ impl Session {
     }
     pub(super) fn accepts_cpu_format(&self, format: u32) -> bool {
         format != PIXEL_NV12
-            || self
-                .configuration
-                .output_color()
-                .accepts_full_range_bt709_nv12()
+            || (self.configuration.chroma_sampling == ChromaSampling::Yuv420
+                && self
+                    .configuration
+                    .output_color()
+                    .accepts_full_range_bt709_nv12())
     }
     #[cfg(feature = "pyrowave-gpu")]
     pub fn gpu_offers(&self) -> &Arc<[DmaBufResourceCapabilities]> {
@@ -797,5 +833,18 @@ fn nv12(bytes: &[u8], width: u32, height: u32, stride: u32) -> CpuBuffer {
         width: width as i32,
         height: height as i32,
         format: 0,
+    }
+}
+
+fn yuv444(bytes: &[u8], width: u32, height: u32, stride: u32) -> CpuBuffer {
+    let plane_size = (stride * height) as usize;
+    CpuBuffer {
+        data: [0, plane_size, 2 * plane_size]
+            .map(|offset| bytes[offset..].as_ptr().cast_mut().cast()),
+        stride: [stride as usize; 3],
+        size: [plane_size; 3],
+        width: width as i32,
+        height: height as i32,
+        format: 2, // PYROWAVE_CPU_BUFFER_FORMAT_YUV444P
     }
 }

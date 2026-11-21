@@ -127,7 +127,10 @@ fn with_source_config<T>(
         bitrate_bps: u64::from(configuration.bitrate),
         profile: 0,
         level: 0,
-        chroma: ENCODER_CHROMA_420,
+        chroma: match configuration.video_stream_format.chroma_sampling {
+            amaterasu_module_sdk::ChromaSampling::Yuv420 => ENCODER_CHROMA_420,
+            amaterasu_module_sdk::ChromaSampling::Yuv444 => ENCODER_CHROMA_444,
+        },
         bit_depth: configuration
             .extension_profile
             .as_ref()

@@ -23,8 +23,8 @@ fn release_fence_belongs_to_the_encoder_that_submitted_the_image() {
         unsafe { signaled(encoder.handle) }
     };
     let config = configuration();
-    let mut first = runtime.encoder(config.width, config.height).unwrap();
-    let mut second = runtime.encoder(config.width, config.height).unwrap();
+    let mut first = runtime.encoder(&config).unwrap();
+    let mut second = runtime.encoder(&config).unwrap();
     assert_eq!(completed(&first), 0);
     assert_eq!(completed(&second), 0);
 

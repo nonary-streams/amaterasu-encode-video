@@ -1,6 +1,7 @@
 //! Adapter from the shared video control request to the codec's own configuration.
 use super::session::{CODEC, CODEC_HDR10, Configuration, Profile, RECORDS};
 use amaterasu_media::*;
+use amaterasu_module_sdk::ChromaSampling;
 use serde_json::{Value, json};
 
 pub(super) fn project(payload: &Value) -> Result<Option<(Value, Value)>, &'static str> {
@@ -70,6 +71,19 @@ pub(super) fn project(payload: &Value) -> Result<Option<(Value, Value)>, &'stati
         ([1; 16], 1)
     };
     let number = |key| original[key].as_u64().ok_or("invalid_configuration");
+    let chroma_sampling = original["video_stream_format"]
+        .get("chroma_sampling")
+        .map(|sampling| serde_json::from_value::<ChromaSampling>(sampling.clone()))
+        .transpose()
+        .map_err(|_| "invalid_configuration")?
+        .unwrap_or_default();
+    let profile_chroma = profile.get("media_format").map_or_else(
+        || json!(ChromaSampling::Yuv420),
+        |format| format["chroma_sampling"].clone(),
+    );
+    if profile_chroma != json!(chroma_sampling) {
+        return Err("encoder_format_unsupported");
+    }
     let color_mode = original
         .get("color_mode")
         .map(|mode| serde_json::from_value(mode.clone()).map_err(|_| "invalid_color_mode"))
@@ -82,6 +96,7 @@ pub(super) fn project(payload: &Value) -> Result<Option<(Value, Value)>, &'stati
         (_, mode) => mode,
     };
     let configuration = Configuration {
+        chroma_sampling,
         profile: if hdr {
             Profile::Hdr10
         } else if ten_bit {
@@ -144,10 +159,16 @@ pub(super) fn common(
     let hdr = ten_bit
         && common.flags & ENCODER_CONFIG_HAS_COLOR != 0
         && common.color.transfer == FRAME_TRANSFER_PQ;
-    if common.bit_depth != if ten_bit { 10 } else { 8 } || common.chroma != ENCODER_CHROMA_420 {
+    if common.bit_depth != if ten_bit { 10 } else { 8 } {
         return Err(MEDIA_UNSUPPORTED);
     }
+    let chroma_sampling = match common.chroma {
+        ENCODER_CHROMA_420 => ChromaSampling::Yuv420,
+        ENCODER_CHROMA_444 => ChromaSampling::Yuv444,
+        _ => return Err(MEDIA_UNSUPPORTED),
+    };
     let configuration = Configuration {
+        chroma_sampling,
         profile: if hdr {
             Profile::Hdr10
         } else if ten_bit {
@@ -217,6 +238,15 @@ mod tests {
         let (projected, echo) = project(&request).unwrap().unwrap();
         assert_eq!(projected["configuration"]["clock_origin_us"], 123);
         assert_eq!(echo["configuration"], request["configuration"]);
+        assert_eq!(projected["configuration"]["chroma_sampling"], Value::Null);
+        request["configuration"]["video_stream_format"]["chroma_sampling"] = json!("yuv444");
+        request["configuration"]["extension_profile"]["media_format"]["chroma_sampling"] =
+            json!("yuv420");
+        assert!(project(&request).is_err());
+        request["configuration"]["extension_profile"]["media_format"]["chroma_sampling"] =
+            json!("yuv444");
+        let (projected, _) = project(&request).unwrap().unwrap();
+        assert_eq!(projected["configuration"]["chroma_sampling"], "yuv444");
         request["configuration"]["extension_profile"]["codec"]["schema"] = json!(1);
         assert!(project(&request).is_err());
     }

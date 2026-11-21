@@ -413,7 +413,7 @@ fn gpu_rendered_dmabufs_encode_through_the_registered_sdk_without_cpu_frames() {
             input_intensity
         };
         let expected = (expected_normalized * 255.0).round() as u8;
-        let decoded16 = decoder.decode16(&received.bytes, 64, 48).unwrap();
+        let decoded16 = decoder.decode16(&received.bytes, &config).unwrap();
         if ten_bit {
             let expected16 = (expected_normalized * 65535.0).round() as u16;
             assert!(
@@ -481,13 +481,13 @@ fn every_renderable_advertised_modifier_preserves_pixels_and_hdr_color() {
                     continue;
                 }
             };
-            let mut encoder = runtime.encoder(64, 48).unwrap();
             // SAFETY: fixture owns immutable rendered storage and all fences
             // through the complete native GPU import and retirement operation.
             let mut config = configuration();
             if hdr {
                 config.profile = session::Profile::Hdr10;
             }
+            let mut encoder = runtime.encoder(&config).unwrap();
             let bytes = unsafe { encoder.encode_gpu(&fixture.frame, &config) }.unwrap();
             drop(fixture);
             drop(encoder);
@@ -515,7 +515,7 @@ fn every_renderable_advertised_modifier_preserves_pixels_and_hdr_color() {
     ] {
         let mut config = configuration();
         config.color_mode = Some(mode);
-        let mut encoder = runtime.encoder(config.width, config.height).unwrap();
+        let mut encoder = runtime.encoder(&config).unwrap();
         // SAFETY: the red fixture owns its pixels and fences through retirement.
         let bytes = unsafe { encoder.encode_gpu(&red_fixture.frame, &config) }.unwrap();
         let decoded = runtime.decode(&bytes, config.width, config.height).unwrap();
@@ -536,14 +536,14 @@ fn every_renderable_advertised_modifier_preserves_pixels_and_hdr_color() {
         .into_iter()
         .find_map(|caps| Image::create_capability(gpu, 64, 48, true, caps, color).ok())
         .expect("renderable HDR color fixture");
-    let mut encoder = runtime.encoder(64, 48).unwrap();
     // SAFETY: colored fixture storage and its acquire fences stay borrowed.
     let mut config = configuration();
     config.profile = session::Profile::Hdr10;
+    let mut encoder = runtime.encoder(&config).unwrap();
     let bytes = unsafe { encoder.encode_gpu(&fixture.frame, &config) }.unwrap();
     drop(fixture);
     drop(encoder);
-    let decoded = runtime.decode16(&bytes, 64, 48).unwrap();
+    let decoded = runtime.decode16(&bytes, &config).unwrap();
     let [r, g, b] = color.map(|component| (component as f64 * 1023.0).round() / 1023.0);
     let midpoint = 512.0 / 1023.0;
     let expected = [
@@ -584,8 +584,10 @@ fn gpu_import_preserves_hdr_at_stream_dimensions_and_rejects_non_fence_acquires(
         let mut config = configuration();
         config.profile = session::Profile::Hdr10;
         config.bitrate = 480_000_000;
+        config.width = width;
+        config.height = height;
         let fixture = Image::create(gpu, width, height, true, 940.0 / 1023.0).unwrap();
-        let mut encoder = runtime.encoder(width, height).unwrap();
+        let mut encoder = runtime.encoder(&config).unwrap();
         let not_a_fence = File::open("/dev/null").unwrap();
         let mut malformed = fixture.frame;
         malformed.planes[0].acquire_fence_fd = not_a_fence.as_raw_fd();
@@ -601,7 +603,7 @@ fn gpu_import_preserves_hdr_at_stream_dimensions_and_rejects_non_fence_acquires(
         let bytes = unsafe { encoder.encode_gpu(&fixture.frame, &config) }.unwrap();
         drop(fixture);
         drop(encoder);
-        let decoded = runtime.decode16(&bytes, width, height).unwrap();
+        let decoded = runtime.decode16(&bytes, &config).unwrap();
         let target = (940.0f64 / 1023.0 * 65535.0).round() as u16;
         let pixels = (width * height) as usize;
         assert!(
@@ -613,5 +615,49 @@ fn gpu_import_preserves_hdr_at_stream_dimensions_and_rejects_non_fence_acquires(
         eprintln!(
             "qualified direct HDR GPU import and invalid-acquire rejection at {width}x{height}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native library, Vulkan DMA-BUF and a GBM render node"]
+fn pyrowave_gpu_roundtrips_full_chroma_at_both_bit_depths() {
+    let path = PathBuf::from(
+        std::env::var_os("AMATERASU_PYROWAVE_LIBRARY").expect("pinned native library"),
+    );
+    let runtime = library::Runtime::load_gpu(&path).unwrap();
+    let gpu = runtime.gpu_context().unwrap();
+    for profile in [
+        session::Profile::Sdr8,
+        session::Profile::Sdr10,
+        session::Profile::Hdr10,
+    ] {
+        let config = session::Configuration {
+            profile,
+            chroma_sampling: amaterasu_module_sdk::ChromaSampling::Yuv444,
+            ..configuration()
+        };
+        let rgb = [1.0, 0.0, 0.0];
+        let fixture = gpu
+            .offers(config.width, config.height, profile.hdr())
+            .into_iter()
+            .find_map(|caps| {
+                Image::create_capability(gpu, config.width, config.height, profile.hdr(), caps, rgb)
+                    .ok()
+            })
+            .expect("renderable color fixture");
+        let mut encoder = runtime.encoder(&config).unwrap();
+        // SAFETY: the fixture keeps its image and fences live through the encode.
+        let packets = unsafe { encoder.encode_gpu(&fixture.frame, &config) }.unwrap();
+        let decoded = runtime.decode16(&packets, &config).unwrap();
+        let plane_samples = (config.width * config.height) as usize;
+        let [cr, luma, cb] = config.output_color().coefficients(profile.ten_bit());
+        for (plane, expected) in decoded.chunks_exact(plane_samples).zip([luma, cb, cr]) {
+            let red = ((expected[0] + expected[3]).clamp(0.0, 1.0) * 65535.0).round() as u16;
+            assert!(
+                plane.iter().all(|value| value.abs_diff(red) <= 600),
+                "{profile:?}: got {} expected {red}",
+                plane[0]
+            );
+        }
     }
 }

@@ -301,12 +301,12 @@ impl EncodeModule {
 
     fn transport_extensions(&self) -> Option<Value> {
         #[cfg(feature = "pyrowave")]
-        if self
+        if let Some(mask) = self
             .pyrowave
             .as_ref()
-            .is_some_and(|plugin| plugin.transport_enabled())
+            .and_then(|plugin| plugin.transport_codec_modes())
         {
-            return Some(json!([{"codec_mode_mask":41943040,"bitstream":"186f0393"}]));
+            return Some(json!([{"codec_mode_mask":mask,"bitstream":"186f0393"}]));
         }
         None
     }

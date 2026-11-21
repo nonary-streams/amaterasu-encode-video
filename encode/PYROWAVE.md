@@ -18,12 +18,12 @@ GPU conversion produces codec planes; encoded packets are returned to the CPU.
 This is direct capture import, not a claim that conversion needs no output
 allocations or that transport and packet handling run on the GPU.
 
-Two submitted profiles are implemented:
+Submitted GPU profiles support 4:2:0 and 4:4:4:
 
 | Profile | Capture | Encoded color | Codec value |
 | --- | --- | --- | --- |
-| `sdr8` | RGB8, BT.709 primaries, sRGB transfer, full range | 8-bit 4:2:0, BT.709 full range | 1 |
-| `hdr10` | RGB10, BT.2020 primaries, PQ transfer, full range | 10-bit precision in R16 GPU planes, 4:2:0, BT.2020 NCL full range | 4 |
+| `sdr8` | RGB8, BT.709 primaries, sRGB transfer, full range | 8-bit, BT.709 full range by default | 1 |
+| `hdr10` | RGB10, BT.2020 primaries, PQ transfer, full range | 10-bit precision in R16 GPU planes, BT.2020 NCL full range by default | 4 |
 
 HDR is not tonemapped or reduced to 8-bit on input. The consumer checks the
 explicit profile, color, geometry, modifier, planes and clock before import.
@@ -41,7 +41,8 @@ borrow. Direct capture guards can stall presentation while an encoder is busy;
 production pacing and stuck-GPU behavior still need live qualification.
 
 `pyrowave` without `pyrowave-gpu` is only the explicit `gpu_only:false` diagnostic
-path. It accepts CPU BGRA8/NV12 with CPU upload and supports SDR only.
+path. It supports 8-bit SDR. BGRA8 can be converted to either chroma mode;
+NV12 input serves 4:2:0.
 
 ## Build and selection
 
@@ -215,7 +216,7 @@ This is an opt-in provider increment, **not a ready RTSP/client route**. The
 current generic route expects a different broker/common configuration and modern
 framing; its metadata route also needs capture v1.11. Production selection,
 compatible framing/feedback, HDR metadata transport and signed composition remain
-to be integrated and qualified. 4:4:4, adaptive bitrate/FEC and PyroWave feedback
+to be integrated and qualified. Adaptive bitrate/FEC and PyroWave feedback
 are not implemented. GPU fixture success does not establish live capture,
 client playback, sustained FPS, pacing, latency or stuck-device shutdown.
 
