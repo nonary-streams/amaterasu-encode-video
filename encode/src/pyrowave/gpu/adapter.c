@@ -181,7 +181,11 @@ int am_pyrowave_gpu_import(struct am_pyrowave_gpu *gpu, const struct am_pyrowave
     /* The required native-library marker guarantees import consumes our private
      * fd only on success, including failures after Vulkan memory allocation. */
     if (gpu->api.image_create(&info, &image->image) != PYROWAVE_SUCCESS) { close(duplicate); free(image); return -1; }
-    if (gpu->api.image_view(image->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, &image->scaling.view) != PYROWAVE_SUCCESS) { am_pyrowave_gpu_retire(image); return -1; }
+    if (gpu->api.image_view(image->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
+                            &image->scaling.view) != PYROWAVE_SUCCESS) {
+        am_pyrowave_gpu_retire(image, 0);
+        return -1;
+    }
     image->scaling.input_color_space = (frame->hdr & 1u) ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     image->scaling.output_color_space = image->scaling.input_color_space;
     image->scaling.intermediate_plane_format = (frame->hdr & 3u) ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
@@ -190,19 +194,20 @@ int am_pyrowave_gpu_import(struct am_pyrowave_gpu *gpu, const struct am_pyrowave
     *output = image;
     return 0;
 }
-int am_pyrowave_gpu_encode(struct am_pyrowave_gpu_image *image, void *encoder, size_t budget) {
-    if (!image || !encoder) return -1;
+int am_pyrowave_gpu_encode(struct am_pyrowave_gpu_image *image, void *encoder, size_t budget, const float *transform) {
+    if (!image || !encoder || !transform) return -1;
     pyrowave_gpu_external_reference reference = { .image = image->image, .queue_family_index = VK_QUEUE_FAMILY_FOREIGN_EXT };
     pyrowave_gpu_sync_operation sync = { .images = &reference, .num_images = 1 };
     pyrowave_rate_control rate = { .maximum_bitstream_size = budget };
-    return image->gpu->api.encode_scaled(encoder, &sync, &sync, &image->scaling, &rate) == PYROWAVE_SUCCESS ? 0 : -1;
+    return image->gpu->api.encode_scaled(encoder, &sync, &sync, &image->scaling, &rate, transform) == PYROWAVE_SUCCESS ? 0 : -1;
 }
-void am_pyrowave_gpu_retire(struct am_pyrowave_gpu_image *image) {
+void am_pyrowave_gpu_retire(struct am_pyrowave_gpu_image *image, uint32_t frame_complete) {
     if (image) {
-        /* Even a failed conversion may have submitted work. Never retire the
-         * capture borrow until all possible reads are independently complete. */
-        image->gpu->api.wait_idle(image->gpu->device);
-        if (image->gpu->wait_idle(image->gpu->vk_device) != VK_SUCCESS) abort();
+        if (frame_complete != 1) {
+            /* A failed conversion can still have submitted GPU work. */
+            image->gpu->api.wait_idle(image->gpu->device);
+            if (image->gpu->wait_idle(image->gpu->vk_device) != VK_SUCCESS) abort();
+        }
         image->gpu->api.image_destroy(image->image);
         free(image);
     }

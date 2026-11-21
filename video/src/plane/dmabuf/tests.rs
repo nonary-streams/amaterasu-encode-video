@@ -495,8 +495,8 @@ fn presentation_query_maps_provider_status() {
         (MEDIA_PENDING, Ok(PresentationQuery::Pending)),
         (MEDIA_BUSY, Ok(PresentationQuery::Pending)),
         (MEDIA_UNSUPPORTED, Ok(PresentationQuery::Unavailable)),
-        (MEDIA_CLOSED, Err("capture_failed")),
-        (MEDIA_BACKEND_ERROR, Err("capture_failed")),
+        (MEDIA_CLOSED, Err(MEDIA_CLOSED)),
+        (MEDIA_BACKEND_ERROR, Err(MEDIA_BACKEND_ERROR)),
     ] {
         harness.presentation_status.set(status);
         assert_eq!(latest_presentation(&api, 3), expected, "{status}");

@@ -25,7 +25,10 @@ use crate::{
 };
 use amaterasu_media::*;
 use amaterasu_module_sdk::{
-    ModuleResult, NativeBinding, RuntimeClient, abi::*, media::native_contracts,
+    ModuleResult, NativeBinding, RuntimeClient,
+    abi::*,
+    media::native_contracts,
+    stream_lifecycle::{LifecycleLayer, NativeStreamFailure},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -141,6 +144,14 @@ pub struct Progress {
     pub transport_admission_count: u64,
 }
 
+/// Failure to observe the capture provider's latest presentation.
+#[derive(Clone, Copy, Debug)]
+pub enum PresentationFailure {
+    ProviderUnavailable,
+    InvalidInterface,
+    Native(Status),
+}
+
 /// An owned copy of a previously accepted capture frame. The native capture
 /// allocation is never retained beyond its synchronous callback.
 pub struct OwnedFrame {
@@ -237,6 +248,9 @@ pub trait Plane {
         expected: Option<CaptureGeometry>,
     ) -> Result<GeometryProgress, &'static str>;
     fn pump(&mut self, input: Pump<'_>) -> Result<Progress, &'static str>;
+    fn take_frame_failure(&mut self, _: u64) -> Option<(LifecycleLayer, NativeStreamFailure)> {
+        None
+    }
     fn drain(&mut self, encoder: u64) -> Result<bool, &'static str>;
     fn retire_encoder_references(&mut self, _: u64) -> Result<(), &'static str> {
         Ok(())
@@ -278,7 +292,7 @@ pub trait Plane {
         &mut self,
         _: CaptureProvider,
         _: u64,
-    ) -> Result<PresentationQuery, &'static str> {
+    ) -> Result<PresentationQuery, PresentationFailure> {
         Ok(PresentationQuery::Unavailable)
     }
 }
@@ -798,6 +812,11 @@ unsafe fn submit_to_encoder(submission: &mut Submission<'_>, frame: &CpuFrame) -
 }
 
 impl Plane for NativePlane {
+    fn take_frame_failure(&mut self, video: u64) -> Option<(LifecycleLayer, NativeStreamFailure)> {
+        self.processing_sessions
+            .get(&video)?
+            .take_failure(self.gpu_processor_service.as_deref()?)
+    }
     fn source_preflight(
         &mut self,
         provider: CaptureProvider,
@@ -1179,20 +1198,21 @@ impl Plane for NativePlane {
         &mut self,
         provider: CaptureProvider,
         capture: u64,
-    ) -> Result<PresentationQuery, &'static str> {
+    ) -> Result<PresentationQuery, PresentationFailure> {
         let binding = self
             .captures
             .get(&provider)
-            .ok_or("capture_provider_unavailable")?;
+            .ok_or(PresentationFailure::ProviderUnavailable)?;
         // SAFETY: the binding retains its validated v1.0 prefix. The v1.5 table
         // is read only after its advertised minor and size cover the query.
-        let prefix =
-            unsafe { binding.table::<CaptureApiPrefix>() }.map_err(|_| "capture_interface")?;
+        let prefix = unsafe { binding.table::<CaptureApiPrefix>() }
+            .map_err(|_| PresentationFailure::InvalidInterface)?;
         if !dmabuf::presentation_tail_available(prefix.base.header) {
             return Ok(PresentationQuery::Unavailable);
         }
-        let api = unsafe { binding.table::<CaptureApiV1_5>() }.map_err(|_| "capture_interface")?;
-        dmabuf::latest_presentation(api, capture)
+        let api = unsafe { binding.table::<CaptureApiV1_5>() }
+            .map_err(|_| PresentationFailure::InvalidInterface)?;
+        dmabuf::latest_presentation(api, capture).map_err(PresentationFailure::Native)
     }
 
     fn hdr_metadata(
@@ -1656,7 +1676,13 @@ impl NativePlane {
         match status {
             STATUS_OK => Ok(Progress {
                 submitted: true,
-                submitted_source_sequence: Some(bridge.last_accepted_sequence()),
+                submitted_source_sequence: Some(bridge.last_accepted().output_sequence),
+                dmabuf_presentation: input
+                    .configuration
+                    .extension_profile
+                    .as_ref()
+                    .map(|_| bridge.last_accepted().capture_sequence),
+                repeat_attempted: !input.capture_due && input.repeat_due,
                 capture_frame_count: 1,
                 ..Progress::default()
             }),

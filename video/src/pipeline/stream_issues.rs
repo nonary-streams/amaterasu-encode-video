@@ -8,7 +8,8 @@
 use super::{Pipeline, Stage, Stream, stage_name};
 use crate::rpc::Send;
 use amaterasu_module_sdk::stream_lifecycle::{
-    LifecycleLayer, StreamBinding, StreamIssue, StreamIssueOutbox, StreamReport,
+    LifecycleLayer, NativeStreamFailure, PROVIDER_FALLBACK_CONFIRMED, StreamBinding, StreamIssue,
+    StreamIssueOutbox,
 };
 
 /// Endings a caller or the host asked for. They are not stream failures.
@@ -71,12 +72,7 @@ impl StreamIssues {
     }
 
     fn take_into(&mut self, retired: &mut StreamIssueOutbox) {
-        for report in self.outbox.drain() {
-            match report {
-                StreamReport::Issue(issue) => retired.push(issue),
-                StreamReport::Binding(binding) => retired.push_binding(binding),
-            }
-        }
+        self.outbox.transfer_to(retired);
     }
 }
 
@@ -159,7 +155,11 @@ impl Stream {
     /// Report why the stream is ending. A drain that fails is a cleanup
     /// failure beside whatever ended the stream, so it is advisory.
     #[track_caller]
-    pub(super) fn report_ending(&mut self, code: &'static str) {
+    pub(super) fn report_ending(
+        &mut self,
+        code: &'static str,
+        failure: Option<(LifecycleLayer, NativeStreamFailure)>,
+    ) {
         let provider_code = self.issues.provider_code.take();
         if self.issues.ending_reported || REQUESTED_ENDINGS.contains(&code) {
             return;
@@ -178,7 +178,10 @@ impl Stream {
                 .then(|| self.encoder_probe_reason.clone())
                 .flatten()
         });
-        let issue = with_cause(issue, dependency_for(self.stage, code));
+        let issue = match failure {
+            Some((dependency, failure)) => issue.caused_by(dependency).with_native_failure(failure),
+            None => with_cause(issue, dependency_for(self.stage, code)),
+        };
         self.issues.push(with_reason(issue, reason.as_deref()));
     }
 
@@ -204,7 +207,26 @@ impl Stream {
         code: &str,
         reason: Option<&str>,
         fallback: &str,
+        dependency_operation: Option<&str>,
     ) {
+        let issue = StreamIssue::demoted(
+            dependency_operation.unwrap_or(&self.issues.operation),
+            LifecycleLayer::EncodeVideo,
+            if dependency_operation.is_some() {
+                PROVIDER_FALLBACK_CONFIRMED
+            } else {
+                stage_name(self.stage)
+            },
+            code,
+            fallback,
+        )
+        .caused_by(dependency);
+        self.issues.push(with_reason(issue, reason));
+    }
+
+    /// A skipped capability is a local choice, not a retired provider attempt.
+    #[track_caller]
+    pub(super) fn report_selection_fallback(&mut self, code: &str, reason: &str, fallback: &str) {
         let issue = StreamIssue::demoted(
             self.issues.operation.clone(),
             LifecycleLayer::EncodeVideo,
@@ -212,8 +234,8 @@ impl Stream {
             code,
             fallback,
         )
-        .caused_by(dependency);
-        self.issues.push(with_reason(issue, reason));
+        .because(reason);
+        self.issues.push(issue);
     }
 }
 

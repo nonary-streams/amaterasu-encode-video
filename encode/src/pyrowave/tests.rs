@@ -10,9 +10,10 @@ use std::{
     sync::Mutex,
 };
 
-fn configuration() -> session::Configuration {
+pub(super) fn configuration() -> session::Configuration {
     session::Configuration {
         profile: session::Profile::Sdr8,
+        color_mode: None,
         width: 64,
         height: 48,
         fps: 60,

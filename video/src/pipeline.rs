@@ -19,14 +19,15 @@ use crate::{
         Settings, TouchSurface, error, is_owned_kwin_output, valid_minimum_fps_target,
     },
     plane::{
-        ENCODE, FrameMetadata, FramePath, GeometryProgress, OwnedFrame, Plane, Progress, Pump,
+        ENCODE, FrameMetadata, FramePath, GeometryProgress, OwnedFrame, Plane, PresentationFailure,
+        Progress, Pump,
     },
     queue::Queues,
     rpc::{self, Send},
 };
 use amaterasu_media::{CaptureGeometry, ColorMode, VideoCodec};
 use amaterasu_module_sdk::diagnostics::LatencyMetric as TimingMetric;
-use amaterasu_module_sdk::stream_lifecycle::LifecycleLayer;
+use amaterasu_module_sdk::stream_lifecycle::{LifecycleLayer, NativeStreamFailure};
 use amaterasu_module_sdk::{Command, EncoderBackend, EncoderIdentity, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,6 +127,7 @@ struct Stream {
     fallback_device_name: Option<String>,
     fallback_error: Option<&'static str>,
     fallback_attempted: bool,
+    pending_capture_fallbacks: Vec<(&'static str, String, &'static str, Option<String>)>,
     fallback_offset: usize,
     fallback_pages: usize,
     fallback_last_output: Option<String>,
@@ -143,6 +145,7 @@ struct Stream {
     encoder: Option<EncoderIdentity>,
     fallback_encoder: Option<EncoderIdentity>,
     encoder_fallback_reason: Option<String>,
+    pending_encoder_fallback: Option<(&'static str, Option<String>, &'static str, String)>,
     restart_pending: bool,
     capture_swap_target: Option<(CaptureProvider, String)>,
     capture_notifications: bool,
@@ -151,6 +154,7 @@ struct Stream {
     encoder_attempt: u8,
     requested_encoder: EncoderSelection,
     encoder_candidates: VecDeque<EncoderChoice>,
+    pending_encoder_probe_warnings: Vec<String>,
     encoder_probe_attempt: u8,
     encoder_configuration_probed: bool,
     encoder_probe_reason: Option<String>,
@@ -342,7 +346,7 @@ fn log_diagnostics(stream: &mut Stream, id: u64, queues: &Arc<Mutex<Queues>>, se
     for part in amaterasu_module_sdk::diagnostics::window_parts(&summary) {
         let _ = send(Command::Log {
             level: amaterasu_module_sdk::diagnostics::WINDOW_LOG_LEVEL as u8,
-            target: "video.pipeline".into(),
+            target: "timing/video.pipeline".into(),
             message: part.to_string(),
         });
     }
@@ -363,15 +367,26 @@ impl Stream {
             self.minimum_fps_target
         }
     }
+    /// Video assigns the output clock and sequence when it feeds capture
+    /// resources to a negotiated encoder. Capture owns the presentation sequence.
+    fn submitted_resources(&self) -> bool {
+        self.frame_path == FramePath::Generic && self.submitted_extension
+    }
+
+    fn paced_resources(&self) -> bool {
+        self.submitted_resources() && self.presentation.is_active()
+    }
+
     /// A repeat resubmits owned CPU pixels, or re-reads the latest DMA-BUF
     /// presentation once the GPU path has delivered one.
     fn has_repeat_source(&self) -> bool {
         self.last_pixels.is_some()
-            || (self.frame_path == FramePath::DmaBuf && self.last_output_at.is_some())
+            || ((self.frame_path == FramePath::DmaBuf || self.paced_resources())
+                && self.last_output_at.is_some())
     }
 
     fn record_repeat_deadline(&mut self, now: Instant, repeated: bool, submitted: bool) {
-        if !self.provider.uses_periodic_capture() {
+        if !self.provider.uses_periodic_capture() && !self.paced_resources() {
             return;
         }
         let period = Duration::from_secs_f64(1.0 / self.repeat_rate());
@@ -383,7 +398,7 @@ impl Stream {
         }
     }
     fn repeat_due(&self, now: Instant) -> bool {
-        if self.provider.uses_periodic_capture() {
+        if self.provider.uses_periodic_capture() || self.paced_resources() {
             return self.has_repeat_source()
                 && self.next_repeat_at.is_some_and(|deadline| now >= deadline);
         }
@@ -424,10 +439,10 @@ impl Stream {
         Some((timestamp_us, sequence))
     }
 
-    /// Asks the capture provider for its newest presentation on the DMA-BUF
-    /// path and reports whether this tick is presentation-paced.
-    fn observe_presentation(&mut self, plane: &mut dyn Plane) -> Result<bool, &'static str> {
-        if self.frame_path != FramePath::DmaBuf {
+    /// Query the capture provider when video can identify the presentation
+    /// delivered by the frame path.
+    fn observe_presentation(&mut self, plane: &mut dyn Plane) -> Result<bool, PresentationFailure> {
+        if self.frame_path != FramePath::DmaBuf && !self.submitted_resources() {
             self.presentation.deactivate();
             return Ok(false);
         }
@@ -554,8 +569,23 @@ impl Stream {
 
     #[track_caller]
     fn cleanup(&mut self, code: &'static str) {
-        eprintln!("amaterasu video cleanup stage={:?} code={code}", self.stage);
-        self.report_ending(code);
+        self.cleanup_with_native_failure(code, None);
+    }
+
+    #[track_caller]
+    fn cleanup_with_native_failure(
+        &mut self,
+        code: &'static str,
+        failure: Option<(LifecycleLayer, NativeStreamFailure)>,
+    ) {
+        match &failure {
+            Some((_, native)) => eprintln!(
+                "amaterasu video cleanup operation={} stage={:?} code={code}: {native}",
+                self.operation, self.stage,
+            ),
+            None => eprintln!("amaterasu video cleanup stage={:?} code={code}", self.stage),
+        }
+        self.report_ending(code, failure);
         if let Some(request) = self.pending.take() {
             self.unsettled = Some(request);
             self.unsettled_effect = stage_mutates_provider(self.stage);
@@ -1191,6 +1221,7 @@ impl Pipeline {
                 fallback_device_name: None,
                 fallback_error: None,
                 fallback_attempted: false,
+                pending_capture_fallbacks: Vec::new(),
                 fallback_offset: 0,
                 fallback_pages: 0,
                 fallback_last_output: None,
@@ -1207,12 +1238,14 @@ impl Pipeline {
                 output,
                 requested_encoder,
                 encoder_candidates: VecDeque::new(),
+                pending_encoder_probe_warnings: Vec::new(),
                 encoder_probe_attempt: 0,
                 encoder_configuration_probed: false,
                 encoder_probe_reason: None,
                 encoder,
                 fallback_encoder: None,
                 encoder_fallback_reason: None,
+                pending_encoder_fallback: None,
                 restart_pending: false,
                 capture_swap_target: None,
                 capture_notifications: false,
@@ -1439,7 +1472,11 @@ impl Pipeline {
                     .startup_frame_ready(&stream.owner, id)
                     .unwrap_or(false);
                 queues.set_geometry(id, stream.desktop_geometry);
-                if let Some(capture) = stream.capture {
+                if matches!(
+                    stream.stage,
+                    Stage::Running | Stage::RestartCloseEncoder | Stage::ReplaceCapture
+                ) && let Some(capture) = stream.capture
+                {
                     match plane.hdr_metadata(id, stream.provider, capture) {
                         Ok(metadata) => queues.set_hdr(id, metadata),
                         Err(code) => stream.cleanup(code),
@@ -1598,8 +1635,25 @@ fn pump(
     // cadence and source timestamps when the selected provider offers both.
     let presentation_paced = match stream.observe_presentation(plane) {
         Ok(paced) => paced,
-        Err(code) => {
-            stream.cleanup(code);
+        Err(PresentationFailure::ProviderUnavailable) => {
+            stream.cleanup("capture_provider_unavailable");
+            return;
+        }
+        Err(PresentationFailure::InvalidInterface) => {
+            stream.cleanup("capture_interface");
+            return;
+        }
+        Err(PresentationFailure::Native(status)) => {
+            let failure = NativeStreamFailure {
+                service: stream.provider.service().into(),
+                call: "latest_presentation".into(),
+                status,
+                capture_generation: None,
+            };
+            stream.cleanup_with_native_failure(
+                "capture_failed",
+                Some((LifecycleLayer::Capture, failure)),
+            );
             return;
         }
     };
@@ -1660,7 +1714,9 @@ fn pump(
     } else {
         stream.repeat_due(now)
     };
-    let frame_clock = if trigger == CaptureTrigger::Presentation {
+    // Negotiated resource encoders timestamp the output at host submission.
+    // Keep that clock independent of the presentation that woke the worker.
+    let frame_clock = if trigger == CaptureTrigger::Presentation && !stream.submitted_resources() {
         let presented_us = stream
             .presentation
             .fresh_timestamp(stream.stream_clock_us(now), frame_interval);
@@ -1814,7 +1870,7 @@ fn pump(
             if capture_start_recorded {
                 cancel_processing_start(queues, generation, id, sequence);
             }
-            stream.cleanup(code);
+            stream.cleanup_with_native_failure(code, plane.take_frame_failure(id));
         }
     }
 }
@@ -2368,12 +2424,12 @@ fn begin_runtime_encoder_recovery(stream: &mut Stream, code: &'static str) -> bo
     {
         return false;
     }
-    stream.report_fallback(
-        LifecycleLayer::EncodeVideo,
+    stream.pending_encoder_fallback = Some((
         code,
         None,
         "software_encoder_restart",
-    );
+        stream.encoder_operation(),
+    ));
     stream.restart_pending = true;
     stream.force_idr = true;
     stream.next_frame = Instant::now();
@@ -2477,12 +2533,7 @@ fn apply_result(
             Ok(Some(reason)) => {
                 let next_candidate = !stream.encoder_candidates.is_empty();
                 if next_candidate {
-                    stream.report_fallback(
-                        LifecycleLayer::EncodeVideo,
-                        "encoder_probe_rejected",
-                        Some(&reason),
-                        "next_encoder_candidate",
-                    );
+                    stream.pending_encoder_probe_warnings.push(reason.clone());
                 }
                 stream.encoder_probe_reason = Some(reason);
                 if !begin_encoder_probe(stream) {
@@ -2503,11 +2554,6 @@ fn apply_result(
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                     })
                     .unwrap_or("unavailable");
-                eprintln!(
-                    "amaterasu encoder probe rejected: provider_code={provider_code} ok={:?} settled={:?}",
-                    payload.get("ok"),
-                    payload.get("settled")
-                );
                 stream.note_provider_code(provider_code);
                 stream.cleanup(code);
             }
@@ -3130,12 +3176,12 @@ fn begin_fallback(stream: &mut Stream, original_error: &'static str) -> bool {
     let Some(device_name) = output_device_name(stream.provider, &stream.output) else {
         return false;
     };
-    stream.report_fallback(
-        LifecycleLayer::Capture,
+    stream.pending_capture_fallbacks.push((
         "capture_provider_failed",
-        Some(original_error),
+        original_error.into(),
         "alternate_capture_provider",
-    );
+        Some(stream.capture_operation.clone()),
+    ));
     stream.fallback_attempted = true;
     stream.no_resources = true;
     stream.fallback_error = Some(original_error);
@@ -3302,12 +3348,12 @@ fn begin_encoder_fallback(stream: &mut Stream, reason: Option<&str>) -> bool {
     let Some(fallback) = stream.fallback_encoder.take() else {
         return false;
     };
-    stream.report_fallback(
-        LifecycleLayer::EncodeVideo,
+    stream.pending_encoder_fallback = Some((
         "encoder_open_failed",
-        reason,
+        reason.map(str::to_owned),
         "software_encoder",
-    );
+        stream.encoder_operation(),
+    ));
     stream.encoder_fallback_reason = Some(reason.unwrap_or("encoder_open_failed").into());
     stream.encoder = Some(fallback);
     stream.encoder_attempt = 1;
@@ -4128,6 +4174,44 @@ fn activate(stream: &mut Stream, id: u64, queues: &Arc<Mutex<Queues>>, send: &mu
             queues.close(id);
         }
     }
+    if stream.stage == Stage::Running {
+        report_confirmed_fallbacks(stream);
+    }
+}
+
+fn report_confirmed_fallbacks(stream: &mut Stream) {
+    for (code, reason, fallback, operation) in std::mem::take(&mut stream.pending_capture_fallbacks)
+    {
+        if let Some(operation) = operation {
+            stream.report_fallback(
+                LifecycleLayer::Capture,
+                code,
+                Some(&reason),
+                fallback,
+                Some(&operation),
+            );
+        } else {
+            stream.report_selection_fallback(code, &reason, fallback);
+        }
+    }
+    for reason in std::mem::take(&mut stream.pending_encoder_probe_warnings) {
+        stream.report_fallback(
+            LifecycleLayer::EncodeVideo,
+            "encoder_probe_rejected",
+            Some(&reason),
+            "next_encoder_candidate",
+            None,
+        );
+    }
+    if let Some((code, reason, fallback, operation)) = stream.pending_encoder_fallback.take() {
+        stream.report_fallback(
+            LifecycleLayer::EncodeVideo,
+            code,
+            reason.as_deref(),
+            fallback,
+            Some(&operation),
+        );
+    }
 }
 
 fn activate_or_resume(
@@ -4141,6 +4225,7 @@ fn activate_or_resume(
         stream.stage = Stage::Running;
         stream.force_idr = true;
         stream.next_frame = Instant::now();
+        report_confirmed_fallbacks(stream);
     } else {
         activate(stream, id, queues, send);
     }

@@ -440,6 +440,8 @@ struct FakePlane {
     fail: bool,
     failure_code: Option<&'static str>,
     failure_code_once: Option<&'static str>,
+    frame_failure: Option<(LifecycleLayer, NativeStreamFailure)>,
+    hdr_failure: Option<&'static str>,
     freshness_api: bool,
     capture_timestamp_api: bool,
     capture_pacing_timestamp_us: u64,
@@ -456,6 +458,7 @@ struct FakePlane {
     frame_paths: Vec<crate::plane::FramePath>,
     /// The vkms table carries the capture v1.5 presentation query.
     presentation_api: bool,
+    presentation_failure: Option<PresentationFailure>,
     /// Newest completed presentation; sequence zero means none yet.
     presentation: amaterasu_media::PresentationStatus,
     presentation_queries: usize,
@@ -468,6 +471,19 @@ struct FakePlane {
 }
 
 impl Plane for FakePlane {
+    fn take_frame_failure(&mut self, _: u64) -> Option<(LifecycleLayer, NativeStreamFailure)> {
+        self.frame_failure.take()
+    }
+
+    fn hdr_metadata(
+        &mut self,
+        _: u64,
+        _: CaptureProvider,
+        _: u64,
+    ) -> Result<Option<amaterasu_media::HdrMetadata>, &'static str> {
+        self.hdr_failure.map_or(Ok(None), Err)
+    }
+
     fn source_preflight(
         &mut self,
         provider: CaptureProvider,
@@ -630,9 +646,12 @@ impl Plane for FakePlane {
         &mut self,
         _: CaptureProvider,
         _: u64,
-    ) -> Result<crate::plane::PresentationQuery, &'static str> {
+    ) -> Result<crate::plane::PresentationQuery, PresentationFailure> {
         use crate::plane::PresentationQuery;
         self.presentation_queries += 1;
+        if let Some(failure) = self.presentation_failure.take() {
+            return Err(failure);
+        }
         Ok(if !self.presentation_api {
             PresentationQuery::Unavailable
         } else if self.presentation.sequence == 0 {
@@ -657,7 +676,9 @@ impl Plane for FakePlane {
             input.timestamp_us,
         ));
         self.frame_paths.push(input.frame_path);
-        let gpu = input.frame_path == crate::plane::FramePath::DmaBuf;
+        let gpu = input.frame_path == FramePath::DmaBuf
+            || (input.frame_path == FramePath::Generic
+                && input.configuration.extension_profile.is_some());
         if gpu
             && input.capture_due
             && let Some(reason) = self.dmabuf_fallback_once.take()
@@ -2108,7 +2129,7 @@ fn running_video_emits_one_interval_summary_and_keeps_stream_running() {
                 level,
                 target,
                 message,
-            } if target == "video.pipeline" => {
+            } if target == "timing/video.pipeline" => {
                 Some((*level, serde_json::from_str::<Value>(message).unwrap()))
             }
             _ => None,
@@ -6755,9 +6776,8 @@ fn the_same_source_format_consumer_accepts_independently_selected_replacement_pr
     }
 }
 
-#[test]
 #[cfg(feature = "submitted-extensions")]
-fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
+fn submitted_extension_stream() -> (Pipeline, Runtime, FakePlane) {
     use amaterasu_contracts::media_profile::{FormatId, VideoProfile};
     let profile = VideoProfile {
         codec: FormatId {
@@ -6819,6 +6839,13 @@ fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
     );
     tick(&mut pipeline, &mut runtime, &mut plane, 12);
     assert_eq!(pipeline.streams[&1].stage, Stage::Running);
+    (pipeline, runtime, plane)
+}
+
+#[test]
+#[cfg(feature = "submitted-extensions")]
+fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
     assert!(runtime.commands.iter().any(|command| matches!(command,Command::Request{service,payload,..} if service==CAPTURE && payload["action"]=="open")));
     assert!(
         runtime

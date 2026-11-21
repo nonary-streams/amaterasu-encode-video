@@ -28,7 +28,7 @@ pub fn presentation_tail_available(header: AbiHeader) -> bool {
 pub fn latest_presentation(
     capture: &CaptureApiV1_5,
     stream: u64,
-) -> Result<PresentationQuery, &'static str> {
+) -> Result<PresentationQuery, Status> {
     let mut presentation = PresentationStatus::default();
     // SAFETY: `presentation` is a live, writable stack value of the exact ABI
     // type for this synchronous call, and the provider retains nothing.
@@ -39,7 +39,7 @@ pub fn latest_presentation(
         STATUS_OK => Ok(PresentationQuery::Latest(presentation)),
         MEDIA_PENDING | MEDIA_BUSY => Ok(PresentationQuery::Pending),
         MEDIA_UNSUPPORTED => Ok(PresentationQuery::Unavailable),
-        _ => Err("capture_failed"),
+        _ => Err(status),
     }
 }
 

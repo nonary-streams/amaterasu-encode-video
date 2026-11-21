@@ -56,12 +56,19 @@ unsafe extern "C" {
         frame: *const Frame,
         image: *mut *mut c_void,
     ) -> i32;
-    fn am_pyrowave_gpu_encode(image: *mut c_void, encoder: *mut c_void, budget: usize) -> i32;
-    fn am_pyrowave_gpu_retire(image: *mut c_void);
+    fn am_pyrowave_gpu_encode(
+        image: *mut c_void,
+        encoder: *mut c_void,
+        budget: usize,
+        transform: *const f32,
+    ) -> i32;
+    fn am_pyrowave_gpu_retire(image: *mut c_void, frame_complete: u32);
 }
+type FrameFenceSignaled = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(super) struct Context {
     native: *mut c_void,
     pub identity: Identity,
+    frame_fence_signaled: Option<FrameFenceSignaled>,
 }
 // SAFETY: device calls and image lifetimes are serialized by Runtime's device
 // mutex. Capability queries only read immutable physical-device properties.
@@ -95,7 +102,7 @@ impl Context {
             image_view: function!("pyrowave_image_get_image_view"),
             image_destroy: function!("pyrowave_image_destroy"),
             wait_idle: function!("pyrowave_amaterasu_wait_idle_v1"),
-            encode_scaled: function!("pyrowave_encoder_encode_gpu_scaled_synchronous"),
+            encode_scaled: function!("pyrowave_amaterasu_encode_scaled_color_v1"),
         };
         // SAFETY: C copies the function table and only borrows the pinned device.
         let native = unsafe { am_pyrowave_gpu_create(&functions, device) };
@@ -105,6 +112,12 @@ impl Context {
         let mut context = Self {
             native,
             identity: Default::default(),
+            // SAFETY: this optional query belongs to the same pinned library as the encoder.
+            frame_fence_signaled: unsafe {
+                library.get::<FrameFenceSignaled>(b"pyrowave_amaterasu_frame_fence_signaled_v1\0")
+            }
+            .ok()
+            .map(|symbol| *symbol),
         };
         if unsafe { am_pyrowave_gpu_identity(native, &mut context.identity) } != 0 {
             return Err("pyrowave_gpu_identity_unavailable");
@@ -196,6 +209,8 @@ impl Context {
         }
         Ok(Import {
             native: image,
+            frame_fence_signaled: self.frame_fence_signaled,
+            frame_complete: false,
             _borrow: PhantomData,
         })
     }
@@ -208,14 +223,35 @@ impl Drop for Context {
 }
 pub(super) struct Import<'a> {
     native: *mut c_void,
+    frame_fence_signaled: Option<FrameFenceSignaled>,
+    frame_complete: bool,
     _borrow: PhantomData<&'a DmaBufFrame>,
 }
 impl Import<'_> {
     /// # Safety
+    /// The caller read back the successful submission of this image on this
+    /// encoder and still holds the device lock. No later submit can replace its fence.
+    pub unsafe fn retire_after_readback(mut self, encoder: *mut c_void) {
+        self.frame_complete = self.frame_fence_signaled.is_some_and(|signaled| {
+            // SAFETY: the encoder and its exact submission remain live until this import drops.
+            unsafe { signaled(encoder) == 1 }
+        });
+    }
+
+    /// # Safety
     /// Encoder belongs to this import's runtime device, which stays serialized.
-    pub unsafe fn encode(&self, encoder: *mut c_void, budget: usize) -> Result<(), &'static str> {
+    pub unsafe fn encode(
+        &self,
+        encoder: *mut c_void,
+        budget: usize,
+        transform: &[[f32; 4]; 3],
+    ) -> Result<(), &'static str> {
         // SAFETY: caller pins the encoder and device; self pins imported storage.
-        if unsafe { am_pyrowave_gpu_encode(self.native, encoder, budget) } == 0 {
+        // The native scaler copies these rows before returning.
+        if unsafe {
+            am_pyrowave_gpu_encode(self.native, encoder, budget, transform.as_ptr().cast())
+        } == 0
+        {
             Ok(())
         } else {
             Err("pyrowave_gpu_encode_failed")
@@ -224,9 +260,9 @@ impl Import<'_> {
 }
 impl Drop for Import<'_> {
     fn drop(&mut self) {
-        // SAFETY: this owns exactly one import. C waits for all possible GPU
-        // accesses, including after native error, before retiring it.
-        unsafe { am_pyrowave_gpu_retire(self.native) };
+        // SAFETY: this owns one import. Without affirmative evidence for this
+        // frame, C drains and verifies the device before releasing the borrow.
+        unsafe { am_pyrowave_gpu_retire(self.native, u32::from(self.frame_complete)) };
     }
 }
 

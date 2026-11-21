@@ -70,6 +70,10 @@ pub(super) struct PresentationPacing {
 }
 
 impl PresentationPacing {
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Records one presentation query and returns whether this tick is
     /// presentation-paced. A newer presentation replaces an undelivered one,
     /// which counts as coalesced.

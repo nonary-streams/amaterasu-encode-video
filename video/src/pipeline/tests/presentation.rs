@@ -70,6 +70,37 @@ fn counters(pipeline: &Pipeline) -> (u64, u64, u64) {
 }
 
 #[test]
+fn presentation_query_failure_reaches_lifecycle_with_its_native_status() {
+    let (mut pipeline, mut runtime, mut plane) = presentation_stream();
+    pipeline.enable_stream_issue_reports();
+    plane.presentation_failure = Some(PresentationFailure::Native(amaterasu_media::MEDIA_CLOSED));
+    tick(&mut pipeline, &mut runtime, &mut plane, 1);
+    assert_eq!(pipeline.streams[&1].error, Some("capture_failed"));
+    tick(&mut pipeline, &mut runtime, &mut plane, 8);
+
+    let report = runtime
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Publish { payload, .. } if payload["code"] == "capture_failed" => {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .expect("capture failure published");
+    assert_eq!(report["caused_by"], "capture");
+    assert_eq!(
+        report["native_failure"]["service"],
+        "amaterasu.capture-vkms/1"
+    );
+    assert_eq!(report["native_failure"]["call"], "latest_presentation");
+    assert_eq!(
+        report["native_failure"]["status"],
+        amaterasu_media::MEDIA_CLOSED
+    );
+}
+
+#[test]
 fn presentation_advance_during_read_is_counted() {
     let mut pacing = crate::pipeline::presentation::PresentationPacing::default();
     assert!(pacing.observe(crate::plane::PresentationQuery::Latest(
@@ -462,4 +493,49 @@ fn capture_readiness_preserves_presentation_pacing_and_the_frame_rate_cap() {
         !pump_once(&mut pipeline, &mut runtime, &mut plane).0,
         "no timer read or repeat is introduced without a new presentation"
     );
+}
+
+#[cfg(feature = "submitted-extensions")]
+#[test]
+fn submitted_resources_pick_up_presentations_between_timer_slots() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    assert_eq!(stream.frame_path, FramePath::Generic);
+    idle_timers(stream);
+    open_rate_cap(stream);
+    plane.presentation_api = true;
+    present(&mut plane, 91, 1_000_000);
+
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    open_rate_cap(stream);
+    idle_timers(stream);
+    let (capture, _, repeat, _) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+    assert!(
+        !capture && !repeat,
+        "an accepted capture is not fresh twice"
+    );
+
+    pipeline.streams.get_mut(&1).unwrap().next_repeat_at = Some(Instant::now());
+    let (capture, _, repeat, _) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+    assert!(
+        !capture && repeat,
+        "idle source still gets its configured keepalive"
+    );
+    assert_eq!(counters(&pipeline), (1, 1, 0));
+
+    hold_rate_cap(pipeline.streams.get_mut(&1).unwrap());
+    present(&mut plane, 92, 1_005_000);
+    assert!(!pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    open_rate_cap(pipeline.streams.get_mut(&1).unwrap());
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+
+    plane.presentation_api = false;
+    present(&mut plane, 93, 1_025_000);
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    open_rate_cap(stream);
+    idle_timers(stream);
+    assert!(!pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    pipeline.streams.get_mut(&1).unwrap().next_frame = Instant::now();
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
 }
