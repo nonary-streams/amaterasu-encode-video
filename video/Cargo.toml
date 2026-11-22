@@ -10,7 +10,6 @@ crate-type = ["cdylib", "rlib"]
 [features]
 test-support = []
 submitted-extensions = []
-linux-ffmpeg-convert = []
 [dependencies]
 amaterasu-contracts.workspace = true
 amaterasu-module-sdk.workspace = true
@@ -18,9 +17,6 @@ amaterasu-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true
-[build-dependencies]
-cc = "1"
-pkg-config = "0.3"
 [dev-dependencies]
 amaterasu-runtime = { path = "../../../crates/runtime" }
 [lints]

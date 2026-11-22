@@ -149,7 +149,7 @@ impl Processor {
             configuration: input.configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: input.provider == CaptureProvider::Wgc,
             capture_reused: false,
             capture_arrival: None,

@@ -423,7 +423,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: false,
             capture_reused: false,
             capture_arrival: None,

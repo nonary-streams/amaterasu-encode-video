@@ -1,6 +1,6 @@
 //! Managed capture-to-encode coordination with bounded native packet delivery.
+mod encoder_catalog;
 mod frame_trace;
-mod image_fit;
 mod model;
 mod native;
 mod pipeline;
@@ -18,7 +18,7 @@ use pipeline::Pipeline;
 use plane::{GeometryProgress, NativePlane, Plane, Progress, Pump};
 use std::sync::{Arc, Mutex};
 
-pub const SERVICE: &str = "amaterasu.video/1";
+pub const SERVICE: &str = amaterasu_module_sdk::video::DEFAULT_CONTROL_SERVICE;
 
 struct Disabled;
 
@@ -47,6 +47,7 @@ pub struct Video {
     _factory: Box<native::Factory>,
     source_preflight: source_preflight::SourcePreflight,
     _unit_factory: Option<Box<native::unit::Factory>>,
+    encoder_catalog: encoder_catalog::Catalog,
 }
 
 impl ManagedModule for Video {
@@ -74,12 +75,18 @@ impl ManagedModule for Video {
                     &runtime,
                     queues.clone(),
                     &settings.resolved_providers(),
+                    &settings.encoder_provider,
                     &settings.external_encoder_providers,
                     &settings.source_encoder_providers,
                     &settings.external_encoder_consumers,
                     settings.cpu_processor_service.as_deref(),
                     settings.gpu_processor_service.as_deref(),
                 )?
+                .with_cpu_frame_fit(
+                    &runtime,
+                    settings.cpu_frame_fit_capture,
+                    settings.cpu_frame_fit_service.as_deref(),
+                )
                 .with_resource_processor(&runtime, settings.resource_processor_service.as_deref())?
                 .with_source_preflight_routes(
                     &runtime,
@@ -96,6 +103,7 @@ impl ManagedModule for Video {
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(|_| "video entropy unavailable")?;
         let unit_service = settings.unit_service.clone();
+        let encoder_catalog = encoder_catalog::Catalog::new(&settings, &random);
         let mut pipeline = Pipeline::new(
             settings,
             format!("{:016x}", u64::from_le_bytes(random)),
@@ -129,19 +137,24 @@ impl ManagedModule for Video {
             _factory: factory,
             source_preflight,
             _unit_factory: unit_factory,
+            encoder_catalog,
         })
     }
 
     fn prepare_shutdown(&mut self, remaining_ms: u64) -> ModuleResult<()> {
         self.pipeline.prepare_shutdown(remaining_ms);
+        self.encoder_catalog.close_admission();
         Ok(())
     }
 
     fn quiesce(&mut self) -> ModuleResult<bool> {
         let runtime = &self.runtime;
-        self.pipeline.quiesce(&mut *self.plane, &mut |command| {
-            send_pipeline_command(runtime, command)
-        })
+        let catalog_idle = self.encoder_catalog.quiesce(runtime);
+        self.pipeline
+            .quiesce(&mut *self.plane, &mut |command| {
+                send_pipeline_command(runtime, command)
+            })
+            .map(|pipeline_idle| catalog_idle && pipeline_idle)
     }
 
     fn tick(&mut self) -> ModuleResult<()> {
@@ -152,6 +165,8 @@ impl ManagedModule for Video {
         self.pipeline.tick(&mut *self.plane, &mut |command| {
             send_pipeline_command(runtime, command)
         });
+        self.encoder_catalog
+            .tick(runtime, self.pipeline.has_streams());
         match runtime.send(Command::Poll {})? {
             Response::Pending => Ok(()),
             Response::Request {
@@ -169,6 +184,17 @@ impl ManagedModule for Video {
                 let mut send = |command| send_pipeline_command(runtime, command);
                 if !self.source_preflight.operation_allowed(&caller, &payload) {
                     rpc::complete(&mut send, id, error("source_preflight_only"));
+                    return Ok(());
+                }
+                if payload["action"]
+                    == amaterasu_module_sdk::encode::SELECTED_ENCODER_CATALOG_ACTION
+                {
+                    let response = if payload.as_object().is_some_and(|object| object.len() == 1) {
+                        self.encoder_catalog.read()
+                    } else {
+                        error("invalid_request")
+                    };
+                    rpc::complete(&mut send, id, response);
                     return Ok(());
                 }
                 if payload["action"] == "preflight_source" {
@@ -245,6 +271,7 @@ fn configure_processing(
 impl Drop for Video {
     fn drop(&mut self) {
         let runtime = &self.runtime;
+        let _ = self.encoder_catalog.quiesce(runtime);
         self.pipeline.stop_native(&mut *self.plane);
         self.pipeline
             .shutdown(&mut |command| send_pipeline_command(runtime, command));

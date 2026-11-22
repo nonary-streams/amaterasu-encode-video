@@ -8,11 +8,9 @@ mod freshness_tests;
 mod lease_lifecycle;
 #[cfg(test)]
 mod preflight_tests;
-#[cfg(amaterasu_swscale)]
 mod preprocess;
 mod processor;
 mod provider_output;
-mod resize;
 mod resource_cpu;
 mod resource_generic;
 mod resource_processor;
@@ -34,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-pub const ENCODE: &str = "amaterasu.encode/1";
+pub const ENCODE: &str = amaterasu_module_sdk::encode::DEFAULT_CONTROL_SERVICE;
 
 /// How captured pixels reach the encoder for one stream.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -108,6 +106,8 @@ pub struct Progress {
     /// A bounded asynchronous processor is still busy; retain the due capture
     /// slot so the next available frame does not wait an additional period.
     pub capture_deferred: bool,
+    pub cpu_fit_fallback: Option<&'static str>,
+    pub capture_trace_started: Option<amaterasu_module_sdk::trace::TraceTime>,
     /// The selected encoder reported no space before GPU processing began.
     pub gpu_input_deferred: bool,
     /// A processed GPU frame reached the encoder and was rejected as busy.
@@ -329,13 +329,47 @@ pub struct NativePlane {
     resource_selections: BTreeMap<u64, resource_cpu::CachedSelection>,
     dmabuf_resource_selections: BTreeMap<u64, dmabuf::CachedSelection>,
     queues: Arc<Mutex<Queues>>,
-    #[cfg(amaterasu_swscale)]
-    processors: preprocess::Processors,
+    frame_fit: Option<FrameFitSelection>,
+}
+
+struct FrameFitSelection {
+    capture: CaptureProvider,
+    processor: Option<preprocess::Processor>,
+    failed_streams: BTreeSet<u64>,
+    fallback_reported: BTreeSet<u64>,
 }
 
 impl NativePlane {
     pub fn with_frame_trace(mut self, trace: crate::frame_trace::FrameTrace) -> Self {
         self.frame_trace = Some(trace);
+        self
+    }
+
+    pub fn with_cpu_frame_fit(
+        mut self,
+        runtime: &RuntimeClient,
+        capture: Option<CaptureProvider>,
+        service: Option<&str>,
+    ) -> Self {
+        if let (Some(capture), Some(service)) = (capture, service) {
+            let processor = match preprocess::Processor::bind(runtime, service) {
+                Ok(processor) => Some(processor),
+                Err(error) => {
+                    let _ = runtime.log(
+                        amaterasu_module_sdk::LogLevel::Warning,
+                        "video.frame_fit",
+                        &format!("selected CPU frame fitter {service} is unavailable: {error}"),
+                    );
+                    None
+                }
+            };
+            self.frame_fit = Some(FrameFitSelection {
+                capture,
+                processor,
+                failed_streams: BTreeSet::new(),
+                fallback_reported: BTreeSet::new(),
+            });
+        }
         self
     }
 
@@ -392,6 +426,7 @@ impl NativePlane {
         runtime: &RuntimeClient,
         queues: Arc<Mutex<Queues>>,
         providers: &BTreeSet<CaptureProvider>,
+        default_encoder_service: &str,
         encoder_providers: &BTreeMap<String, String>,
         source_providers: &BTreeMap<String, crate::model::SourceEncoderRegistration>,
         consumer_providers: &BTreeMap<String, String>,
@@ -433,7 +468,7 @@ impl NativePlane {
             )?;
             let mut encoders = BTreeMap::new();
             for service in (!providers.is_empty())
-                .then_some(ENCODE)
+                .then_some(default_encoder_service)
                 .into_iter()
                 .chain(encoder_providers.values().map(String::as_str))
             {
@@ -499,7 +534,7 @@ impl NativePlane {
                 capture_preflights: BTreeMap::new(),
                 unbound,
                 encoders,
-                active_encoder: ENCODE.to_owned(),
+                active_encoder: default_encoder_service.to_owned(),
                 processor: processor_service
                     .map(|service| {
                         runtime.bind_native_typed(
@@ -533,8 +568,7 @@ impl NativePlane {
                 capture_events: capture_events::Subscriptions::new(runtime.work_notifier()),
                 resource_selections: BTreeMap::new(),
                 dmabuf_resource_selections: BTreeMap::new(),
-                #[cfg(amaterasu_swscale)]
-                processors: preprocess::Processors::default(),
+                frame_fit: None,
             })
         }
     }
@@ -605,7 +639,7 @@ struct Submission<'a> {
     configuration: &'a Configuration,
     status: Status,
     called: bool,
-    allow_resize: bool,
+    frame_size_mismatch: bool,
     track_wgc_arrival: bool,
     capture_reused: bool,
     capture_arrival: Option<CaptureArrival>,
@@ -696,50 +730,14 @@ unsafe fn submit_frame(
         submission.status = STATUS_INVALID_ARGUMENT;
         return STATUS_OK;
     }
-    let size_matches = frame.width == submission.configuration.width
-        && frame.height == submission.configuration.height;
-    let resize_started = Instant::now();
-    let resized = if size_matches {
-        None
-    } else if submission.allow_resize {
-        // SAFETY: the capture provider retains the validated allocation until
-        // this synchronous callback returns; the resizer copies every pixel.
-        let result = unsafe { frame.bytes() }.and_then(|pixels| {
-            resize::fit_bgra(
-                frame,
-                pixels,
-                submission.configuration.width,
-                submission.configuration.height,
-            )
-        });
-        match result {
-            Ok(frame) => Some(frame),
-            Err(status) => {
-                submission.status = status;
-                return STATUS_OK;
-            }
-        }
-    } else {
+    if submission.processor.is_none()
+        && (frame.width != submission.configuration.width
+            || frame.height != submission.configuration.height)
+    {
+        submission.frame_size_mismatch = true;
         submission.status = STATUS_INVALID_ARGUMENT;
         return STATUS_OK;
-    };
-    let normalized;
-    let frame = if let Some(resized) = &resized {
-        submission.frame_copy_us = elapsed_micros(resize_started);
-        normalized = CpuFrame {
-            width: resized.width,
-            height: resized.height,
-            format: resized.format,
-            stride: resized.stride,
-            data: resized.bytes.as_ptr(),
-            len: resized.bytes.len(),
-            timestamp_us: frame.timestamp_us,
-            sequence: frame.sequence,
-        };
-        &normalized
-    } else {
-        frame
-    };
+    }
     let mut forwarded = *frame;
     forwarded.timestamp_us = submission.timestamp_us;
     forwarded.sequence = submission.sequence;
@@ -1252,13 +1250,16 @@ impl Plane for NativePlane {
     fn pump(&mut self, input: Pump<'_>) -> Result<Progress, &'static str> {
         // Some encoders return this frame's bytes in the same pump. Record
         // acceptance before polling output, while the consumer cannot see it yet.
-        let capture_started = self
-            .frame_trace
+        let frame_trace = self.frame_trace;
+        let capture_started = frame_trace
             .filter(|_| input.capture_due || input.repeat_due)
             .map(|trace| (trace, trace.now()));
         let record_submission = |progress: &Progress| {
             if progress.submitted
-                && let Some((trace, started)) = capture_started
+                && let Some(trace) = frame_trace
+                && let Some(started) = progress
+                    .capture_trace_started
+                    .or_else(|| capture_started.map(|(_, started)| started))
             {
                 trace.submitted(
                     input.video,
@@ -1396,27 +1397,37 @@ impl Plane for NativePlane {
                 .table::<EncoderApi>()
         }
         .map_err(|_| "encoder_interface")?;
-        #[cfg(amaterasu_swscale)]
-        let processed = if self.processor.is_none()
-            && input.provider == CaptureProvider::Pipewire
-            && input.configuration.color_mode.is_default()
-            && input.capture != 0
-        {
+        let mut frame_fit = self.frame_fit.as_mut().filter(|selection| {
+            self.processor.is_none() && selection.capture.identity() == input.provider.identity()
+        });
+        let mut progress = if let Some(selection) = frame_fit.as_mut().filter(|selection| {
+            selection.processor.is_some() && !selection.failed_streams.contains(&input.video)
+        }) {
+            let processor = selection.processor.as_mut().expect("selected fitter");
             let binding = self
                 .captures
                 .get(&input.provider)
                 .ok_or("capture_provider_unavailable")?;
-            // SAFETY: this binding retained its validated capture prefix.
+            // SAFETY: this selected capture binding retains its validated prefix.
             let capture_api =
                 unsafe { binding.table::<CaptureApiPrefix>() }.map_err(|_| "capture_interface")?;
-            Some(self.processors.pump(capture_api, encoder_api, &input)?)
-        } else {
-            None
-        };
-        #[cfg(not(amaterasu_swscale))]
-        let processed: Option<Progress> = None;
-        let progress = if let Some(progress) = processed {
-            progress
+            match processor.pump(
+                capture_api,
+                encoder_api,
+                &input,
+                capture_started.map(|(_, started)| started),
+            ) {
+                Ok(progress) => progress,
+                Err(preprocess::UNAVAILABLE) => {
+                    processor.remove(input.video);
+                    selection.failed_streams.insert(input.video);
+                    Progress {
+                        capture_deferred: input.capture_due,
+                        ..Progress::default()
+                    }
+                }
+                Err(code) => return Err(code),
+            }
         } else if input.capture_due {
             let binding = self
                 .captures
@@ -1474,6 +1485,17 @@ impl Plane for NativePlane {
         } else {
             Progress::default()
         };
+        if progress.submitted
+            && let Some(selection) = frame_fit
+            && (selection.processor.is_none() || selection.failed_streams.contains(&input.video))
+            && selection.fallback_reported.insert(input.video)
+        {
+            progress.cpu_fit_fallback = Some(if selection.processor.is_none() {
+                "provider_unbound"
+            } else {
+                "provider_failed"
+            });
+        }
         let progress = if !progress.submitted && !progress.dropped && input.repeat_due {
             if let Some(frame) = input.repeat_frame {
                 repeat(encoder_api, frame, &input)?
@@ -1564,10 +1586,13 @@ impl Plane for NativePlane {
         self.resource_selections.remove(&video);
         self.dmabuf_resource_selections.remove(&video);
         self.capture_events.remove(video);
-        #[cfg(amaterasu_swscale)]
-        self.processors.remove(video);
-        #[cfg(not(amaterasu_swscale))]
-        let _ = video;
+        if let Some(selection) = &mut self.frame_fit {
+            if let Some(processor) = &mut selection.processor {
+                processor.remove(video);
+            }
+            selection.failed_streams.remove(&video);
+            selection.fallback_reported.remove(&video);
+        }
     }
 
     fn capture_notice(
@@ -1913,7 +1938,7 @@ fn capture(
         configuration: input.configuration,
         status: MEDIA_PENDING,
         called: false,
-        allow_resize: input.provider == CaptureProvider::Pipewire,
+        frame_size_mismatch: false,
         track_wgc_arrival: input.provider == CaptureProvider::Wgc
             && (!input.constant_rate || capture_timestamp_api.is_some() || freshness_api.is_some()),
         capture_reused: false,
@@ -2006,6 +2031,9 @@ fn capture(
     }
     if !matches!(result, STATUS_OK | MEDIA_PENDING | MEDIA_BUSY) {
         return Err("capture_failed");
+    }
+    if submission.frame_size_mismatch {
+        return Err("capture_dimensions_require_processing");
     }
     if submission.called && !matches!(submission.status, STATUS_OK | MEDIA_BUSY) {
         return Err("frame_rejected");
@@ -2314,7 +2342,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: false,
             capture_reused: false,
             capture_arrival: None,
@@ -2407,7 +2435,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,
@@ -2505,7 +2533,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,
@@ -2624,7 +2652,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,
@@ -2675,81 +2703,6 @@ mod tests {
         assert_eq!(observed.0[1].1, 21);
         assert_eq!(observed.0[1].2, vec![0x6b; source_bytes.len()]);
     }
-    #[test]
-    fn portal_resize_submits_and_retains_the_complete_fitted_frame() {
-        let mut observed = SubmittedFrames::default();
-        let api = EncoderApi {
-            base: NativeInterface {
-                header: AbiHeader::of::<EncoderApi>(),
-                context: (&mut observed as *mut SubmittedFrames).cast(),
-                release: None,
-            },
-            submit: record_frame,
-            receive,
-            drain,
-        };
-        let configuration: Configuration = serde_json::from_value(serde_json::json!({
-            "width":16,"height":16,"fps":30,"bitrate":100000
-        }))
-        .unwrap();
-        let mut pixels = vec![0x6b; 32 * 32 * 4];
-        let captured = CpuFrame {
-            width: 32,
-            height: 32,
-            format: PIXEL_BGRA8,
-            stride: 128,
-            data: pixels.as_ptr(),
-            len: pixels.len(),
-            timestamp_us: 1,
-            sequence: 1,
-        };
-        let mut submission = Submission {
-            api: &api,
-            processor: None,
-            video: 0,
-            encoder: 2,
-            configuration: &configuration,
-            status: MEDIA_PENDING,
-            called: false,
-            allow_resize: true,
-            track_wgc_arrival: false,
-            capture_reused: false,
-            capture_arrival: None,
-            force_idr: false,
-            timestamp_us: 12,
-            sequence: 3,
-            frame: None,
-            owned_frame: None,
-            encoder_submit_us: 0,
-            frame_copy_us: 0,
-        };
-        // SAFETY: this test retains both the borrowed source and submission
-        // context throughout the synchronous capture callback.
-        assert_eq!(
-            unsafe { submit((&mut submission as *mut Submission<'_>).cast(), &captured) },
-            STATUS_OK
-        );
-        assert_eq!(submission.status, STATUS_OK);
-        let metadata = submission.frame.unwrap();
-        assert_eq!(
-            (metadata.width, metadata.height, metadata.stride),
-            (16, 16, 64)
-        );
-        assert_eq!((metadata.timestamp_us, metadata.sequence), (12, 3));
-        pixels.fill(0);
-        let retained = submission.owned_frame.unwrap();
-        assert_eq!(retained.bytes.len(), 16 * 16 * 4);
-        assert!(
-            retained
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|pixel| *pixel == [0x6b, 0x6b, 0x6b, 255])
-        );
-        assert_eq!(observed.0[0].2, retained.bytes);
-    }
-
     #[test]
     fn native_submission_passes_force_idr_as_exact_c_flag() {
         unsafe extern "C" fn flag(
@@ -2815,7 +2768,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,
@@ -2887,7 +2840,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,
@@ -2915,7 +2868,7 @@ mod tests {
             configuration: &configuration,
             status: MEDIA_PENDING,
             called: false,
-            allow_resize: false,
+            frame_size_mismatch: false,
             track_wgc_arrival: true,
             capture_reused: false,
             capture_arrival: None,

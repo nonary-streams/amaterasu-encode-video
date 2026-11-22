@@ -90,6 +90,7 @@ fn plane(host: &mut Host, queues: Arc<Mutex<Queues>>) -> NativePlane {
         &runtime,
         queues,
         &BTreeSet::new(),
+        crate::plane::ENCODE,
         &BTreeMap::new(),
         &[(
             "fixture".into(),

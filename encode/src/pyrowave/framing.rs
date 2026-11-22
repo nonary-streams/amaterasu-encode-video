@@ -3,7 +3,7 @@ use super::session::{CODEC, CODEC_HDR10, RECORDS};
 use amaterasu_media::*;
 use amaterasu_module_sdk::{
     abi::*,
-    video_framing::{FramingProvider, OwnedFramePlan},
+    video_framing::{FramingProvider, OwnedFramePlan, WireBudget},
 };
 
 pub(super) struct Framer;
@@ -14,6 +14,10 @@ fn supported(codec: EncoderFormatId, framing: EncoderFormatId) -> bool {
     (same(codec, CODEC) || same(codec, CODEC_HDR10)) && same(framing, RECORDS)
 }
 impl FramingProvider for Framer {
+    fn supports_wire_budget(&self, codec: EncoderFormatId, framing: EncoderFormatId) -> bool {
+        supported(codec, framing)
+    }
+
     fn probe(
         &self,
         _: &str,
@@ -29,6 +33,33 @@ impl FramingProvider for Framer {
         }
         Ok(())
     }
+    fn encoder_bitrate(
+        &self,
+        principal: &str,
+        codec: EncoderFormatId,
+        framing: EncoderFormatId,
+        limits: &VideoFramingLimits,
+        budget: WireBudget,
+    ) -> Result<u32, Status> {
+        self.probe(principal, codec, framing, limits)?;
+        if budget.wire_kbps > 1_000_000
+            || limits.max_fec_blocks as usize > VIDEO_FRAME_MAX_BLOCKS
+            || limits.max_datagrams > VIDEO_FRAME_MAX_DATAGRAMS
+            || limits.max_fec_percentage > 255
+            || limits.min_fec_percentage > limits.max_fec_percentage
+            || limits.min_parity_shards > 255
+        {
+            return Err(STATUS_INVALID_ARGUMENT);
+        }
+        encoder_bitrate_bps(
+            budget.wire_kbps,
+            budget.fps,
+            budget.audio_payload_bps,
+            limits,
+        )
+        .ok_or(MEDIA_UNSUPPORTED)
+    }
+
     fn plan(
         &self,
         principal: &str,
@@ -206,5 +237,87 @@ mod tests {
                 .plan("test", &unit, &bytes[..bytes.len() - 1], &limits)
                 .is_err()
         );
+    }
+}
+
+/// Convert a total wire rate into the encoder's fixed per-frame payload budget.
+/// The length-prefixed compatibility route protects all shards with FEC.
+fn encoder_bitrate_bps(
+    wire_kbps: u32,
+    fps: u32,
+    audio_bps: u32,
+    limits: &VideoFramingLimits,
+) -> Option<u32> {
+    // Reserve half again for the audio parity and 500 kbps for control and audio headers.
+    let audio_kbps = (u64::from(audio_bps) * 3).div_ceil(2_000);
+    let video_kbps = u64::from(wire_kbps).checked_sub(audio_kbps + 500)?;
+    // Ethernet framing plus IPv6, UDP, RTP and the optional video encryption header.
+    let datagram_bytes = u64::from(limits.packet_size) + 134;
+    let frame_wire_bytes = (video_kbps * 125).checked_div(u64::from(fps))?;
+    let available_shards = (frame_wire_bytes / datagram_bytes)
+        .min(limits.max_wire_bytes / datagram_bytes)
+        .min(u64::from(limits.max_datagrams)) as u32;
+    let parity_shards = |data: u32| {
+        (data * limits.min_fec_percentage)
+            .div_ceil(100)
+            .max(limits.min_parity_shards)
+    };
+    let data_per_block = if limits.min_fec_percentage == 0 && limits.min_parity_shards == 0 {
+        1023
+    } else {
+        (1..255)
+            .rev()
+            .find(|data| data + parity_shards(*data) <= 255)?
+    };
+    let mut available = available_shards;
+    let mut data_shards = 0;
+    for _ in 0..limits.max_fec_blocks {
+        let data = (1..=data_per_block.min(available)).rev().find(|data| {
+            let parity = parity_shards(*data);
+            data + parity <= available && parity <= (data * limits.max_fec_percentage).div_ceil(100)
+        });
+        let Some(data) = data else { break };
+        available -= data + parity_shards(data);
+        data_shards += data;
+    }
+    let framed_bytes = u64::from(data_shards) * u64::from(limits.packet_size.checked_sub(16)?);
+    // The eight-byte transport header, codec sequence header and length words
+    // also occupy payload. Adjacent codec packets together exceed 1024 bytes.
+    let encoder_bytes = framed_bytes.checked_sub(24 + framed_bytes.div_ceil(128))? & !3;
+    if encoder_bytes < 1024 {
+        return None;
+    }
+    (encoder_bytes * 8 * u64::from(fps)).try_into().ok()
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn configured_rate_fits_the_real_packet_and_fec_ceiling() {
+        let mut limits = VideoFramingLimits {
+            packet_size: 1360,
+            min_parity_shards: 2,
+            min_fec_percentage: 20,
+            max_fec_percentage: 255,
+            max_fec_blocks: 4,
+            max_datagrams: 2048,
+            max_wire_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        };
+        for fps in [60, 120] {
+            let bitrate = encoder_bitrate_bps(695_000, fps, 128_000, &limits).unwrap();
+            assert!((500_000_000..=525_000_000).contains(&bitrate), "{bitrate}");
+            let codec_bytes = u64::from(bitrate) / (8 * u64::from(fps));
+            let framed_bytes = codec_bytes + codec_bytes.div_ceil(128) + 24;
+            let shards = framed_bytes.div_ceil(1344);
+            let parity = (shards / 212) * 43 + ((shards % 212) * 20).div_ceil(100).max(2);
+            assert!((shards + parity) * 1494 <= 694_308 * 125 / u64::from(fps));
+        }
+        limits.max_fec_blocks = 1;
+        let one_block = encoder_bitrate_bps(695_000, 120, 128_000, &limits).unwrap();
+        assert!(one_block < 272_000_000);
+        assert_eq!(encoder_bitrate_bps(500, 120, 128_000, &limits), None);
     }
 }

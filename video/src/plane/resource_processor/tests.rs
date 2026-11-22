@@ -406,6 +406,7 @@ fn exercise<P: CpuResourceProcessor>(
         &runtime,
         Arc::new(Mutex::new(Queues::default())),
         &[CaptureProvider::Wgc].into(),
+        crate::plane::ENCODE,
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),

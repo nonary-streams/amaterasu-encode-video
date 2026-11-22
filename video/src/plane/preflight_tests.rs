@@ -213,6 +213,7 @@ fn unchanged_native_video_captures_old_prefix_with_or_without_preflight_decorato
             &runtime,
             Arc::new(Mutex::new(Queues::default())),
             &[CaptureProvider::Vkms].into(),
+            crate::plane::ENCODE,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),

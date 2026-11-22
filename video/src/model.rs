@@ -280,6 +280,8 @@ impl Copy for SourcePreflightRoute {}
 pub struct Settings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_encoder_service")]
+    pub encoder_provider: String,
     /// Separately granted negotiated-unit service, absent in legacy deployments.
     #[serde(default)]
     pub unit_service: Option<String>,
@@ -301,6 +303,8 @@ pub struct Settings {
     pub source_encoder_providers: BTreeMap<String, SourceEncoderRegistration>,
     #[serde(default)]
     pub cpu_processor_service: Option<String>,
+    pub cpu_frame_fit_service: Option<String>,
+    pub cpu_frame_fit_capture: Option<CaptureProvider>,
     #[serde(skip)]
     pub gpu_processor_service: Option<String>,
     /// Explicit generic resource processor; v1.0 uses signed startup settings.
@@ -320,6 +324,10 @@ pub struct Settings {
     #[serde(default = "default_drain_timeout")]
     pub drain_timeout_ms: u64,
 }
+fn default_encoder_service() -> String {
+    amaterasu_module_sdk::encode::DEFAULT_CONTROL_SERVICE.into()
+}
+
 fn default_providers() -> BTreeSet<CaptureProvider> {
     #[cfg(target_os = "linux")]
     {
@@ -337,6 +345,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: false,
+            encoder_provider: default_encoder_service(),
             unit_service: None,
             capture_providers: default_providers(),
             external_capture_providers: BTreeMap::new(),
@@ -346,6 +355,8 @@ impl Default for Settings {
             external_encoder_consumers: BTreeMap::new(),
             source_encoder_providers: BTreeMap::new(),
             cpu_processor_service: None,
+            cpu_frame_fit_service: None,
+            cpu_frame_fit_capture: None,
             gpu_processor_service: None,
             resource_processor_service: None,
             gpu_processor_opt_in: false,
@@ -359,7 +370,7 @@ impl Default for Settings {
 impl Settings {
     fn source_services_distinct(&self) -> bool {
         let mut occupied: BTreeSet<&str> = BTreeSet::new();
-        occupied.insert("amaterasu.encode/1");
+        occupied.insert(&self.encoder_provider);
         if self
             .unit_service
             .as_deref()
@@ -411,7 +422,22 @@ impl Settings {
         })
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.source_preflight_routes.len() > 32
+        if self.cpu_frame_fit_service.is_some() != self.cpu_frame_fit_capture.is_some()
+            || self
+                .cpu_frame_fit_service
+                .as_deref()
+                .is_some_and(|service| !valid_external_service(service))
+            || self.cpu_frame_fit_capture.is_some_and(|capture| {
+                !self
+                    .resolved_providers()
+                    .iter()
+                    .any(|selected| selected.identity() == capture.identity())
+            })
+        {
+            return Err("invalid_cpu_frame_fit_selection");
+        }
+        if !valid_external_service(&self.encoder_provider)
+            || self.source_preflight_routes.len() > 32
             || self.source_preflight_routes.iter().any(|(key, provider)| {
                 key.is_empty()
                     || key.len() > 128
@@ -1717,6 +1743,7 @@ mod tests {
 
         let settings = Settings {
             enabled: true,
+            encoder_provider: default_encoder_service(),
             unit_service: None,
             capture_providers: [CaptureProvider::X11].into(),
             external_capture_providers: BTreeMap::new(),
@@ -1726,6 +1753,8 @@ mod tests {
             external_encoder_consumers: BTreeMap::new(),
             source_encoder_providers: BTreeMap::new(),
             cpu_processor_service: None,
+            cpu_frame_fit_service: None,
+            cpu_frame_fit_capture: None,
             gpu_processor_service: None,
             gpu_processor_opt_in: false,
             processing_frame_settings: None,
@@ -1749,6 +1778,7 @@ mod tests {
 
         let settings = Settings {
             enabled: true,
+            encoder_provider: default_encoder_service(),
             unit_service: None,
             capture_providers: [CaptureProvider::Kms].into(),
             external_capture_providers: BTreeMap::new(),
@@ -1758,6 +1788,8 @@ mod tests {
             external_encoder_consumers: BTreeMap::new(),
             source_encoder_providers: BTreeMap::new(),
             cpu_processor_service: None,
+            cpu_frame_fit_service: None,
+            cpu_frame_fit_capture: None,
             gpu_processor_service: None,
             gpu_processor_opt_in: false,
             processing_frame_settings: None,

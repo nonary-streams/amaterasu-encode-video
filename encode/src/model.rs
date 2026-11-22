@@ -338,6 +338,8 @@ pub struct DescriptionCapabilities {
     pub max_width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_limit: Option<amaterasu_module_sdk::encode::ModeLimit>,
 }
 
 /// One complete coded picture: an H.264/HEVC Annex B access unit or an AV1
@@ -417,6 +419,7 @@ mod tests {
             inputs: vec!["cpu", "dmabuf"],
             max_width: Some(4096),
             max_height: Some(2304),
+            mode_limit: None,
         };
         let extended = serde_json::to_value(&description).unwrap();
         assert_eq!(extended["inputs"], serde_json::json!(["cpu", "dmabuf"]));

@@ -87,6 +87,7 @@ fn describe(device: &DeviceRecord, codec: Codec) -> Option<EncoderDescription> {
             inputs,
             max_width: Some(caps.max_width.min(CONFIGURATION_MAX_WIDTH)),
             max_height: Some(caps.max_height.min(CONFIGURATION_MAX_HEIGHT)),
+            mode_limit: None,
         },
     })
 }

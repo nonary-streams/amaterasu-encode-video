@@ -104,6 +104,7 @@ struct Runtime {
     capture_touch_surface: Option<Value>,
     capture_source_observation: Option<Value>,
     capture_open_errors: BTreeMap<CaptureProvider, &'static str>,
+    constant_rate_offers: std::collections::BTreeSet<CaptureProvider>,
     capture_admission_errors: BTreeMap<CaptureProvider, &'static str>,
     capture_outputs: BTreeMap<CaptureProvider, Vec<Value>>,
     capture_page_size: Option<usize>,
@@ -238,6 +239,12 @@ impl Runtime {
                             error(code)
                         } else {
                             let mut result = json!({"ok":true,"stream":41});
+                            if payload["constant_rate"] == true
+                                && (provider == CaptureProvider::Wgc
+                                    || self.constant_rate_offers.contains(&provider))
+                            {
+                                result["constant_rate"] = json!(true);
+                            }
                             if let Some(clock) = payload.get("resource_capture_clock") {
                                 result["resource_capture_clock"] = clock.clone();
                                 if !self.omit_capture_contract {
@@ -1066,7 +1073,7 @@ fn unsupported_amd_av1_latency_modes_fail_before_opening_lower_resources() {
 }
 
 #[test]
-fn constant_rate_delivery_is_opt_in_and_only_forwards_for_wgc() {
+fn constant_rate_delivery_requires_the_selected_capture_provider_to_confirm_it() {
     let (mut pipeline, mut runtime, mut plane) = setup();
     let mut request = open();
     let Operation::Open {
@@ -1095,15 +1102,54 @@ fn constant_rate_delivery_is_opt_in_and_only_forwards_for_wgc() {
                 && payload.get("wgc_pacing_smoothing").is_none()
     )));
 
-    let (mut pipeline, mut runtime, _) = setup();
+    let (mut pipeline, mut runtime, mut plane) = setup();
     let mut request = open();
     let Operation::Open { constant_rate, .. } = &mut request else {
         unreachable!();
     };
     *constant_rate = true;
     pipeline.handle("alice", 100, request, &mut |command| runtime.send(command));
-    assert_eq!(runtime.completed[0].1["code"], "constant_rate_requires_wgc");
-    assert_eq!(runtime.open_effects, 0);
+    tick(&mut pipeline, &mut runtime, &mut plane, 16);
+    assert_eq!(
+        runtime.completed[0].1["code"],
+        "capture_constant_rate_unconfirmed"
+    );
+    assert_eq!(runtime.open_effects, 1);
+    assert!(runtime.commands.iter().any(|command| matches!(
+        command,
+        Command::Request { service, payload, .. }
+            if service == CaptureProvider::Dxgi.service() && payload["action"] == "close"
+    )));
+
+    let mut request = open();
+    let Operation::Open {
+        capture_provider,
+        constant_rate,
+        ..
+    } = &mut request
+    else {
+        unreachable!();
+    };
+    *capture_provider = capture_provider_for_service("acme.capture/1").unwrap();
+    *constant_rate = true;
+    let settings: Settings = serde_json::from_value(json!({
+        "enabled":true,
+        "capture_providers":[],
+        "external_capture_providers":{"acme":"acme.capture/1"}
+    }))
+    .unwrap();
+    settings.validate().unwrap();
+    let mut pipeline = Pipeline::new(
+        settings,
+        "test".into(),
+        Arc::new(Mutex::new(Queues::default())),
+    );
+    let mut runtime = Runtime::default();
+    runtime.constant_rate_offers.insert(*capture_provider);
+    let mut plane = FakePlane::default();
+    pipeline.handle("alice", 101, request, &mut |command| runtime.send(command));
+    tick(&mut pipeline, &mut runtime, &mut plane, 8);
+    assert_eq!(runtime.completed[0].1["constant_rate"], true);
 }
 
 #[test]
@@ -6942,4 +6988,32 @@ fn startup_status_waits_for_real_keyframe_output_and_rejects_later_failure() {
             .map(|stream| stream.response(1)["startup_frame_ready"].clone()),
         Some(json!(true))
     );
+}
+
+#[test]
+fn ordinary_open_uses_the_composed_default_encoder() {
+    let mut runtime = Runtime::default();
+    let mut plane = FakePlane::default();
+    let mut pipeline = Pipeline::new(
+        Settings {
+            enabled: true,
+            capture_providers: [CaptureProvider::Dxgi].into(),
+            encoder_provider: "example.encode/1".into(),
+            ..Settings::default()
+        },
+        "replacement".into(),
+        Arc::new(Mutex::new(Queues::default())),
+    );
+
+    pipeline.handle("alice", 99, open(), &mut |command| runtime.send(command));
+    tick(&mut pipeline, &mut runtime, &mut plane, 8);
+
+    assert!(matches!(pipeline.streams[&1].stage, Stage::Running));
+    assert!(runtime.commands.iter().any(|command| matches!(
+        command, Command::Request { service, payload, .. }
+            if service == "example.encode/1" && payload["action"] == "open"
+    )));
+    assert!(!runtime.commands.iter().any(|command| matches!(
+        command, Command::Request { service, .. } if service == ENCODE
+    )));
 }

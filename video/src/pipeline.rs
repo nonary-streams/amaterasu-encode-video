@@ -615,6 +615,7 @@ pub struct Pipeline {
     pending_queue_closes: BTreeSet<u64>,
     providers: BTreeSet<CaptureProvider>,
     source_preflight_routes: BTreeMap<String, crate::model::SourcePreflightRoute>,
+    default_encoder_service: String,
     encoder_providers: BTreeMap<String, String>,
     source_encoders: BTreeMap<String, crate::model::SourceEncoderRegistration>,
     encoder_consumers: BTreeSet<String>,
@@ -650,6 +651,10 @@ fn initial_stage(provider: CaptureProvider, encoder: &EncoderSelection) -> Stage
 }
 
 impl Pipeline {
+    pub fn has_streams(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
     pub fn new(settings: Settings, epoch: String, queues: Arc<Mutex<Queues>>) -> Self {
         let processing_generation = queues
             .lock()
@@ -664,6 +669,7 @@ impl Pipeline {
             pending_queue_closes: BTreeSet::new(),
             providers: settings.resolved_providers(),
             source_preflight_routes: settings.resolved_source_preflight_routes(),
+            default_encoder_service: settings.encoder_provider,
             encoder_providers: settings.external_encoder_providers,
             source_encoders: settings.source_encoder_providers,
             encoder_consumers: settings
@@ -1009,7 +1015,7 @@ impl Pipeline {
             registration.control_service.clone()
         } else {
             match specification.encoder_provider.as_deref() {
-                None => ENCODE.to_owned(),
+                None => self.default_encoder_service.clone(),
                 Some(alias) => match self.encoder_providers.get(alias) {
                     Some(service) => service.clone(),
                     None => {
@@ -1093,8 +1099,6 @@ impl Pipeline {
             && !self.providers.contains(&provider)
         {
             Some("capture_provider_not_allowed")
-        } else if constant_rate && provider != CaptureProvider::Wgc {
-            Some("constant_rate_requires_wgc")
         } else if !valid_minimum_fps_target(minimum_fps_target)
             || !(if source_id.is_some() && !submitted_extension {
                 configuration.validate_source()
@@ -1754,6 +1758,13 @@ fn pump(
         force_idr: stream.force_idr,
     }) {
         Ok(progress) => {
+            if let Some(reason) = progress.cpu_fit_fallback {
+                stream.report_selection_fallback(
+                    "cpu_frame_fit_unavailable",
+                    reason,
+                    "direct_cpu_frames",
+                );
+            }
             let completed_at = Instant::now();
             if capture_start_recorded && !progress.submitted {
                 cancel_processing_start(queues, generation, id, sequence);
@@ -2465,7 +2476,7 @@ fn apply_result(
                 identity,
                 &stream.configuration,
                 &payload,
-                stream.encoder_provider.is_some(),
+                stream.encoder_service != ENCODE,
             )
         {
             stream.owned_capture.record_encoder_inputs(accepts_dmabuf);
@@ -2642,7 +2653,7 @@ fn apply_result(
                 &stream.configuration,
                 &candidates_payload,
                 prefer_dmabuf,
-                stream.encoder_provider.is_some(),
+                stream.encoder_service != ENCODE,
             ) {
                 Ok(choice) => {
                     stream.fallback_encoder = x264_fallback_for_auto(
@@ -2674,7 +2685,7 @@ fn apply_result(
                                 &stream.configuration,
                                 &candidates_payload,
                                 prefer_dmabuf,
-                                stream.encoder_provider.is_some(),
+                                stream.encoder_service != ENCODE,
                             ) {
                                 Ok(next) => stream.encoder_candidates.push_back(next),
                                 Err(_) => break,
@@ -2708,6 +2719,12 @@ fn apply_result(
                 return false;
             };
             stream.capture = Some(capture);
+            if let Err(code) =
+                amaterasu_module_sdk::capture::confirm_constant_rate(stream.constant_rate, &payload)
+            {
+                stream.cleanup(code);
+                return false;
+            }
             stream.source_observation = match observed_capture(&payload) {
                 Ok(observation) => observation,
                 Err(code) => {
@@ -4081,7 +4098,7 @@ fn fitted_touch_port(
     if !surface.validate() {
         return Err("invalid_capture_touch_surface");
     }
-    let fit = crate::image_fit::ImageFit::new(
+    let fit = amaterasu_module_sdk::media::ImageFit::new(
         surface.width,
         surface.height,
         configuration.width,

@@ -226,13 +226,15 @@ and centered black bars when needed to preserve its aspect ratio. This does not
 change monitor positions, resolution or scaling, and does not grant absolute
 pointer mapping without authoritative capture geometry.
 
-The Linux `linux-ffmpeg-convert` feature moves default BT.709-limited portal
-resizing and color conversion to a joined worker using system libswscale.
-Only one frame may be outstanding, so slow conversion cannot build an input-loop
-stall or an unbounded queue. The worker returns fitted NV12 pixels, preserving the
-encoder's existing range contract. Other color modes retain the BGRA path.
-The video artifact embeds its required swscale/avutil ABI majors; Linux packaging
-and user-service preflight check those exact system loader dependencies.
+The Linux session composition selects `amaterasu.cpu-frame-fit/1` for
+borrowed PipeWire frames. The processor owns all pixel resizing. If the
+selected provider certifies an identity frame, video submits the original
+pixels directly. The PipeWire component's optional `linux-ffmpeg-convert`
+feature enables worker-side libswscale conversion to fitted NV12 for
+BT.709 limited-range output. Other modes retain fitted BGRA. The supplied
+provider keeps at most one outstanding job per stream. Linux packaging
+and user-service preflight verify the artifact's exact swscale/avutil ABI
+dependencies.
 
 The optional configuration.color_mode selects the SDR matrix/range used for
 BGRA conversion and encoder signaling: bt601_limited, bt601_full,
@@ -260,12 +262,13 @@ Uncertain requests, permission errors, capacity failures, and other backend
 errors do not trigger fallback. Status keeps the requested output ID and reports
 the provider that actually opened the stream. Legacy requests that specify only
 `capture_provider` remain pinned. `wgcc` implies WGC constant-rate delivery and
-is pinned; auto and empty modes never change rate semantics during fallback. For
-WGC only, `"constant_rate":true` asks capture to return the latest image at
-each scheduled read when no new frame is ready. Video's configured FPS sets the
-read cadence; the WGC module does not busy-wait or create a timer. The default is
-event-driven WGC delivery. Product-level `capture = wgcc` routing through NVHTTP,
-RTSP, and stream-session is still pending.
+is pinned; auto and empty modes never change rate semantics during fallback.
+The low-level `"constant_rate":true` field asks any selected capture provider
+to return the latest image at a scheduled read when no new frame is ready.
+The provider must confirm the selected mode in its open reply, and video
+uses the configured FPS for its read cadence. The WGC module implements
+this mode without busy-waiting or creating a timer. Event-driven delivery
+remains the default WGC mode.
 
 Linux PipeWire capture requires `pipewire` in the startup provider allowlist.
 An authenticated management client calls `/v1/capture/select_portal_source`
@@ -613,8 +616,17 @@ it before encoding. Repeats use the accepted processed pixels and do not invoke
 the processor again. A processor protocol violation or failure terminates the
 stream, including a violation after encoder submission. Processing requires CPU
 frames: an automatically chosen VKMS path can fall back to PipeWire, while a
-pinned DMA-BUF provider fails with `processor_requires_cpu`. The built-in
-PipeWire conversion fast path is bypassed when a processor is configured.
+pinned DMA-BUF provider fails with `processor_requires_cpu`. A selected
+CPU processor owns preprocessing on this path.
+
+For fitted borrowed CPU capture, trusted startup settings
+`cpu_frame_fit_capture` and `cpu_frame_fit_service` pin the selected capture
+alias and versioned fit service. Provide an ordered provider dependency and
+native-use grant. For the included Linux provider, set `frame_fit_enabled`
+on capture-pipewire. When a selected fitter is unavailable, video can
+submit matching source dimensions directly and reports the fallback after
+the encoder accepts its first frame. A source that requires a transform
+fails with `capture_dimensions_require_processing`.
 
 
 To select a frame processor, the host supplies a signed processing composition
