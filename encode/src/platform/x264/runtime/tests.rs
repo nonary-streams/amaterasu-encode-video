@@ -152,6 +152,35 @@ fn independently_decode(packets: &[Packet]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires matching system x264 runtime"]
+fn advertised_software_encoder_accepts_720p90() {
+    let mut config = configuration(None, None);
+    config.width = 1280;
+    config.height = 720;
+    config.fps = 90;
+    let mode = amaterasu_module_sdk::encode::ModeLimit {
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+    };
+    let encoder = description().expect("x264 available");
+    assert!(
+        encoder
+            .capabilities
+            .mode_limit
+            .is_none_or(|limit| limit.supports(mode))
+    );
+    let mut encoder = Encoder::open(&encoder.identity, &config).unwrap();
+    encoder
+        .submit(synthetic_frame(0, 1280, 720), 0, true)
+        .unwrap();
+    encoder.drain().unwrap();
+    let packet = encoder.receive().unwrap().expect("encoded frame");
+    assert!(packet.keyframe);
+    assert!(!packet.bytes.is_empty());
+}
+
+#[test]
 #[ignore = "requires matching system x264 runtime and independent FFmpeg decoder"]
 fn software_encodes_real_nv12_with_timestamps_forced_idr_and_independent_decode() {
     let mut configuration = configuration(None, None);

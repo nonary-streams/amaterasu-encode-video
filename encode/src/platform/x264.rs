@@ -73,14 +73,7 @@ pub fn description() -> Option<EncoderDescription> {
         codec: "h264",
         hardware: false,
         vendor_id: None,
-        capabilities: crate::model::DescriptionCapabilities {
-            mode_limit: Some(amaterasu_module_sdk::encode::ModeLimit {
-                width: 1920,
-                height: 1080,
-                fps: 60,
-            }),
-            ..Default::default()
-        },
+        capabilities: Default::default(),
     })
 }
 
