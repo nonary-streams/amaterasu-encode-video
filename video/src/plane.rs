@@ -307,6 +307,7 @@ pub struct NativePlane {
     encoders: BTreeMap<String, NativeBinding>,
     active_encoder: String,
     source_encoders: BTreeMap<String, NativeBinding>,
+    unavailable_extensions: BTreeSet<String>,
     resource_consumers: BTreeMap<String, NativeBinding>,
     resource_bridges: BTreeMap<u64, (String, resource_generic::ResourceBridge)>,
     stream_clocks: BTreeMap<u64, (u64, [u8; 16])>,
@@ -489,16 +490,33 @@ impl NativePlane {
                     )?,
                 );
             }
+            let standard_route_bound =
+                !captures.is_empty() && encoders.contains_key(default_encoder_service);
+            let optional_extension = |registration: &crate::model::SourceEncoderRegistration| {
+                standard_route_bound
+                    && !registration.extension_profiles.is_empty()
+                    && !encoder_providers
+                        .values()
+                        .any(|service| service == &registration.control_service)
+            };
+            let mut unavailable_extensions = BTreeSet::new();
             let mut source_encoders = BTreeMap::new();
             for registration in source_providers.values() {
-                let binding = runtime.bind_native_typed(
+                match runtime.bind_native_typed(
                     &registration.native_service,
                     native_contracts::ENCODER_PROVIDER,
                     ENCODER_PROVIDER_INTERFACE_MAJOR,
                     ENCODER_PROVIDER_INTERFACE_MINOR,
                     ENCODER_PROVIDER_API_V1_0_SIZE,
-                )?;
-                source_encoders.insert(registration.control_service.clone(), binding);
+                ) {
+                    Ok(binding) => {
+                        source_encoders.insert(registration.control_service.clone(), binding);
+                    }
+                    Err(_) if optional_extension(registration) => {
+                        unavailable_extensions.insert(registration.control_service.clone());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let mut resource_consumers = BTreeMap::new();
             for (alias, service) in consumer_providers {
@@ -506,14 +524,25 @@ impl NativePlane {
                     .get(alias)
                     .or_else(|| source_providers.get(alias).map(|p| &p.control_service))
                     .ok_or("missing consumer encoder")?;
-                let binding = runtime.bind_native_typed(
+                if unavailable_extensions.contains(control) {
+                    continue;
+                }
+                match runtime.bind_native_typed(
                     service,
                     native_contracts::FRAME_RESOURCE_CONSUMER,
                     FRAME_RESOURCE_CONSUMER_INTERFACE_MAJOR,
                     FRAME_RESOURCE_CONSUMER_INTERFACE_MINOR,
                     FRAME_RESOURCE_CONSUMER_API_V1_0_SIZE,
-                )?;
-                resource_consumers.insert(control.clone(), binding);
+                ) {
+                    Ok(binding) => {
+                        resource_consumers.insert(control.clone(), binding);
+                    }
+                    Err(_) if source_providers.get(alias).is_some_and(optional_extension) => {
+                        source_encoders.remove(control);
+                        unavailable_extensions.insert(control.clone());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Ok(Self {
                 frame_trace: None,
@@ -529,6 +558,7 @@ impl NativePlane {
                 resource_bridges: BTreeMap::new(),
                 stream_clocks: BTreeMap::new(),
                 source_encoders,
+                unavailable_extensions,
                 sources: BTreeMap::new(),
                 captures,
                 capture_preflights: BTreeMap::new(),
@@ -571,6 +601,10 @@ impl NativePlane {
                 frame_fit: None,
             })
         }
+    }
+
+    pub fn unavailable_extensions(&self) -> &BTreeSet<String> {
+        &self.unavailable_extensions
     }
 }
 

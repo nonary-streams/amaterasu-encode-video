@@ -6,6 +6,7 @@ use amaterasu_module_sdk::EncoderIdentity;
 const CAPTURE: &str = "amaterasu.capture-dxgi/1";
 
 mod capture_preflight_retry;
+mod managed_capture;
 mod preflight_sdk;
 mod request_retirement;
 mod stream_issues;
@@ -103,6 +104,8 @@ struct Runtime {
     capture_geometry: Option<Value>,
     capture_touch_surface: Option<Value>,
     capture_source_observation: Option<Value>,
+    bound_capture_open_identity: Option<(u64, String)>,
+    bound_capture_lookup_identity: Option<(u64, String)>,
     capture_open_errors: BTreeMap<CaptureProvider, &'static str>,
     constant_rate_offers: std::collections::BTreeSet<CaptureProvider>,
     capture_admission_errors: BTreeMap<CaptureProvider, &'static str>,
@@ -239,6 +242,14 @@ impl Runtime {
                             error(code)
                         } else {
                             let mut result = json!({"ok":true,"stream":41});
+                            if payload.get("capture_binding").is_some() {
+                                let (handle, operation) =
+                                    self.bound_capture_open_identity.clone().unwrap_or_else(|| {
+                                        (41, payload["operation_id"].as_str().unwrap().into())
+                                    });
+                                result["stream"] = json!(handle);
+                                result["operation_id"] = json!(operation);
+                            }
                             if payload["constant_rate"] == true
                                 && (provider == CaptureProvider::Wgc
                                     || self.constant_rate_offers.contains(&provider))
@@ -263,6 +274,17 @@ impl Runtime {
                             }
                             result
                         }
+                    } else if action == "lookup"
+                        && let Some(observed) = &self.capture_source_observation
+                    {
+                        let (handle, operation) = self
+                            .bound_capture_lookup_identity
+                            .clone()
+                            .unwrap_or_else(|| {
+                                (41, payload["operation_id"].as_str().unwrap().into())
+                            });
+                        json!({"ok":true,"stream":handle,"operation_id":operation,
+                            "observed_capture":observed})
                     } else if action == "select_source" {
                         json!({
                             "ok":true,"selection_state":"ready",
@@ -1038,38 +1060,6 @@ fn selected_color_mode_is_forwarded_to_encoder_open() {
         })
         .unwrap();
     assert_eq!(encoder_open["configuration"]["color_mode"], "bt601_limited");
-}
-
-#[test]
-fn unsupported_amd_av1_latency_modes_fail_before_opening_lower_resources() {
-    for mode in [
-        AmdAv1LatencyMode::None,
-        AmdAv1LatencyMode::PowerSaving,
-        AmdAv1LatencyMode::Realtime,
-        AmdAv1LatencyMode::Lowest,
-    ] {
-        let (mut pipeline, mut runtime, plane) = setup();
-        let mut operation = open();
-        let Operation::Open { configuration, .. } = &mut operation else {
-            unreachable!();
-        };
-        configuration.amd_av1_latency_mode = mode;
-
-        pipeline.handle("alice", 99, operation, &mut |command| runtime.send(command));
-
-        assert_eq!(
-            runtime.completed[0].1["code"],
-            "amd_av1_latency_mode_unsupported"
-        );
-        assert!(!runtime.commands.iter().any(|command| matches!(
-            command,
-            Command::Request { service, .. } if service == CAPTURE || service == ENCODE
-        )));
-        assert_eq!(runtime.open_effects, 0);
-        assert!(pipeline.streams.is_empty());
-        assert_eq!(pipeline.next_id, 0);
-        assert_eq!(plane.calls, 0);
-    }
 }
 
 #[test]
@@ -5033,19 +5023,14 @@ fn explicit_software_ignores_hardware_and_preserves_unavailable_reason() {
 }
 
 #[test]
-fn unsupported_nvenc_policies_fail_before_capture_or_encoder_allocation() {
-    for settings in [
-        json!({"nvenc_preset":7}),
-        json!({"nvenc_twopass":"full_res"}),
-        json!({"nvenc_preset":0}),
-    ] {
+fn invalid_nvenc_policies_fail_before_capture_or_encoder_allocation() {
+    for settings in [json!({"nvenc_preset":0}), json!({"nvenc_vbv_increase":401})] {
         let (mut pipeline, mut runtime, mut plane) = setup();
         let mut operation = open();
         let Operation::Open { configuration, .. } = &mut operation else {
             unreachable!()
         };
         configuration.nvenc_settings = serde_json::from_value(settings).unwrap();
-        let invalid = configuration.nvenc_settings.validate().is_err();
         pipeline.handle("alice", 99, operation, &mut |command| runtime.send(command));
         tick(&mut pipeline, &mut runtime, &mut plane, 4);
         assert!(pipeline.streams.is_empty());
@@ -5058,12 +5043,97 @@ fn unsupported_nvenc_policies_fail_before_capture_or_encoder_allocation() {
         );
         assert_eq!(
             runtime.completed.last().unwrap().1["code"],
-            if invalid {
-                "invalid_nvenc_settings"
-            } else {
-                "nvenc_settings_unsupported"
-            }
+            "invalid_nvenc_settings"
         );
+    }
+}
+
+#[test]
+fn selected_replacement_provider_receives_tuning_in_probe_and_running_open() {
+    let (mut nvenc, mut amd) = (open_configuration(), open_configuration());
+    nvenc.nvenc_settings.nvenc_preset = 7;
+    nvenc.nvenc_settings.nvenc_twopass = amaterasu_module_sdk::NvencTwoPass::FullRes;
+    amd.codec = VideoCodec::Av1;
+    amd.amd_av1_latency_mode = AmdAv1LatencyMode::Realtime;
+
+    for (configuration, field) in [(nvenc, "nvenc_settings"), (amd, "amd_av1_latency_mode")] {
+        let (mut pipeline, mut runtime, mut plane) = setup();
+        pipeline
+            .encoder_providers
+            .insert("vendor".into(), "example.encode/1".into());
+        let codec = codec_name(configuration.codec);
+        runtime.encoder_enumeration_override = Some(json!({
+            "ok":true,"enabled":true,"encoders":[{
+                "identity":{"clsid":"vendor.encoder","friendly_name":"Vendor","hardware_url":null},
+                "name":"Vendor","codec":codec,"hardware":true
+            }]
+        }));
+        let expected = json!(&configuration)[field].clone();
+        let mut operation = auto_open();
+        let Operation::Open {
+            configuration: selected,
+            encoder_provider,
+            ..
+        } = &mut operation
+        else {
+            unreachable!()
+        };
+        **selected = configuration;
+        *encoder_provider = Some("vendor".into());
+
+        pipeline.handle("alice", 99, operation, &mut |command| runtime.send(command));
+        tick(&mut pipeline, &mut runtime, &mut plane, 20);
+        assert_eq!(
+            runtime.completed[0].1["state"], "running",
+            "{:?}",
+            runtime.completed
+        );
+        for action in ["probe", "open"] {
+            let request = runtime
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    Command::Request {
+                        service, payload, ..
+                    } if service == "example.encode/1" && payload["action"] == action => {
+                        Some(payload)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("replacement did not receive {action}"));
+            assert_eq!(request["configuration"][field], expected);
+        }
+    }
+}
+
+#[test]
+fn selected_provider_policy_rejection_retains_the_reason() {
+    let (mut nvenc, mut amd) = (open_configuration(), open_configuration());
+    nvenc.nvenc_settings.nvenc_preset = 7;
+    amd.amd_av1_latency_mode = AmdAv1LatencyMode::Realtime;
+
+    for (configuration, code) in [
+        (nvenc, "nvenc_settings_unsupported"),
+        (amd, "amd_av1_latency_mode_unsupported"),
+    ] {
+        let (mut pipeline, mut runtime, mut plane) = setup();
+        runtime
+            .encoder_probe_replies
+            .insert(encoder_identity().clsid, error(code));
+        let mut operation = auto_open();
+        let Operation::Open {
+            configuration: selected,
+            ..
+        } = &mut operation
+        else {
+            unreachable!()
+        };
+        **selected = configuration;
+
+        pipeline.handle("alice", 99, operation, &mut |command| runtime.send(command));
+        tick(&mut pipeline, &mut runtime, &mut plane, 20);
+        assert_eq!(runtime.completed[0].1["code"], code);
+        assert_eq!(runtime.open_effects, 0);
     }
 }
 
@@ -5342,6 +5412,63 @@ fn extension_source_requires_trusted_profile_and_configured_unit_service() {
 }
 
 #[test]
+fn unavailable_extension_fences_its_explicit_requests_and_standard_video_runs() {
+    let profile = json!({
+        "codec":{"namespace_id":7,"value":8,"schema":1},
+        "framing":{"namespace_id":7,"value":9,"schema":1},
+        "wire_selector":4,"payload_type":100,"encoding_name":"EXAMPLE"
+    });
+    let settings: Settings = serde_json::from_value(json!({
+        "enabled":true, "capture_providers":["dxgi"], "unit_service":"fixture.units/1",
+        "source_encoder_providers": {"fixture": {
+            "control_service":"fixture.optional-control/1", "native_service":"fixture.optional-encoder/1",
+            "source_ids":[1], "extension_profiles":[profile], "submitted":true
+        }},
+        "external_encoder_consumers":{"fixture":"fixture.optional-consumer/1"}
+    })).unwrap();
+    settings.validate().unwrap();
+    let mut pipeline = Pipeline::new(
+        settings,
+        "test".into(),
+        Arc::new(Mutex::new(Queues::default())),
+    );
+    pipeline.set_unavailable_extensions(["fixture.optional-control/1".into()].into());
+    let mut runtime = Runtime::default();
+    let mut plane = FakePlane::default();
+
+    let mut configuration = open_configuration();
+    configuration.extension_profile = Some(serde_json::from_value(profile).unwrap());
+    for (id, action) in [(91, "probe_source"), (92, "open")] {
+        let mut payload = json!({
+            "action":action, "source_id":1, "encoder_provider":"fixture",
+            "encoder":encoder_identity(), "configuration":configuration
+        });
+        if action == "open" {
+            payload["capture_provider"] = json!("dxgi");
+            payload["output"] = json!("display-1");
+        }
+        let operation = serde_json::from_value(payload).unwrap();
+        pipeline.handle("alice", id, operation, &mut |command| runtime.send(command));
+        assert_eq!(
+            runtime.completed.last().unwrap().1["code"],
+            "encoder_source_unavailable"
+        );
+    }
+    assert!(
+        !runtime
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::Request { .. }))
+    );
+    pipeline.handle("alice", 93, auto_open(), &mut |command| {
+        runtime.send(command)
+    });
+    tick(&mut pipeline, &mut runtime, &mut plane, 20);
+    assert_eq!(runtime.completed.last().unwrap().1["state"], "running");
+    assert_eq!(pipeline.streams[&1].encoder_service, ENCODE);
+}
+
+#[test]
 fn explicitly_registered_generic_consumer_routes_capture_to_generic_plane() {
     let (mut pipeline, mut runtime, mut plane) = setup();
     pipeline
@@ -5471,6 +5598,7 @@ fn external_options_require_explicit_alias_and_preserve_replay_identity() {
         .encoder_providers
         .insert("vendor".into(), "example.encode/1".into());
     let specification = |alias: Option<&str>, quality| OpenSpec {
+        capture_binding: None,
         source_capture_context: None,
         packet_boundaries: false,
         operation_id: Some("external-options".into()),
@@ -6865,6 +6993,7 @@ fn submitted_extension_stream() -> (Pipeline, Runtime, FakePlane) {
         91,
         Operation::OpenWithOptions {
             specification: Box::new(crate::model::OpenSpec {
+                capture_binding: None,
                 packet_boundaries: true,
                 operation_id: None,
                 provider: CaptureProvider::Dxgi,

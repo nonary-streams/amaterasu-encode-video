@@ -11,7 +11,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-use amaterasu_module_sdk::{Command, ModuleResult, RuntimeClient};
+use amaterasu_module_sdk::{Command, LogLevel, ModuleResult, RuntimeClient};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -59,23 +59,34 @@ pub struct Plugin {
     _framing: Box<amaterasu_module_sdk::video_framing::Factory<framing::Framer>>,
 }
 impl Plugin {
-    pub fn register(runtime: &RuntimeClient, settings: Settings) -> ModuleResult<Self> {
-        if !settings.library_path.is_absolute() {
-            return Err("PyroWave requires a trusted absolute library path".into());
-        }
+    pub fn start_optional(
+        runtime: &RuntimeClient,
+        settings: Settings,
+    ) -> ModuleResult<Option<Self>> {
         let transport_codec_modes = settings.transport_codec_modes();
-        let selected = if settings.gpu_only {
-            #[cfg(feature = "pyrowave-gpu")]
-            {
-                library::Runtime::load_gpu(&settings.library_path)?
+        let selected = match load_runtime(&settings) {
+            Ok(selected) => selected,
+            Err(code) => {
+                let _ = runtime.log(
+                    LogLevel::Warning,
+                    "encoder.pyrowave",
+                    &format!(
+                        "PyroWave unavailable at startup reason={code} fallback=standard_codecs"
+                    ),
+                );
+                return Ok(None);
             }
-            #[cfg(not(feature = "pyrowave-gpu"))]
-            {
-                return Err("GPU-bound PyroWave requires the pyrowave-gpu build feature".into());
-            }
-        } else {
-            library::Runtime::load(&settings.library_path)?
         };
+        // Registration can publish native pointers. Keep composition failures
+        // fatal once registration begins so the host discards the entire load.
+        Self::register(runtime, selected, transport_codec_modes).map(Some)
+    }
+
+    fn register(
+        runtime: &RuntimeClient,
+        selected: std::sync::Arc<library::Runtime>,
+        transport_codec_modes: Option<u32>,
+    ) -> ModuleResult<Self> {
         let shared = session::State::new(selected);
         let registration = Box::new(native::Registration::new(shared.clone()));
         for service in [CONTROL_SERVICE, PROVIDER_SERVICE, CONSUMER_SERVICE] {
@@ -131,4 +142,17 @@ impl Plugin {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close(owner, id);
     }
+}
+
+fn load_runtime(settings: &Settings) -> Result<std::sync::Arc<library::Runtime>, &'static str> {
+    if !settings.library_path.is_absolute() {
+        return Err("pyrowave_library_path_not_absolute");
+    }
+    if !settings.gpu_only {
+        return library::Runtime::load(&settings.library_path);
+    }
+    #[cfg(feature = "pyrowave-gpu")]
+    return library::Runtime::load_gpu(&settings.library_path);
+    #[cfg(not(feature = "pyrowave-gpu"))]
+    Err("pyrowave_gpu_feature_disabled")
 }

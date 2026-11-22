@@ -1,22 +1,7 @@
 use amaterasu_media::{ColorMode, VideoCodec};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AmdAv1LatencyMode {
-    #[default]
-    Auto,
-    None,
-    PowerSaving,
-    Realtime,
-    Lowest,
-}
-
-impl AmdAv1LatencyMode {
-    fn is_auto(mode: &Self) -> bool {
-        *mode == Self::Auto
-    }
-}
+pub use amaterasu_module_sdk::AmdAv1LatencyMode;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -327,6 +312,9 @@ pub struct EncoderDescription {
 pub struct DescriptionCapabilities {
     #[serde(skip_serializing_if = "is_false")]
     pub hdr10: bool,
+    /// Can encode ten-bit samples without HDR signaling.
+    #[serde(skip_serializing_if = "is_false")]
+    pub sdr10: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub yuv444: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -414,6 +402,7 @@ mod tests {
         );
         description.capabilities = DescriptionCapabilities {
             hdr10: false,
+            sdr10: false,
             yuv444: false,
             yuv444_10bit: false,
             inputs: vec!["cpu", "dmabuf"],

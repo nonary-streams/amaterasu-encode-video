@@ -63,6 +63,9 @@ fn select_target(
         return Err("capture_swap_limit");
     }
     request.validate().map_err(|_| "invalid_capture_swap")?;
+    if stream.capture_binding.is_some() {
+        return Err("capture_swap_requires_lifecycle_binding");
+    }
     // The existing GPU cancellation contract retires an encoder/processor
     // stream permanently. Reusing it after a capture change needs a separate
     // pipeline restart, deliberately outside this capture-only API increment.

@@ -71,11 +71,11 @@ non-default codecs. Current backends accept only 8-bit SDR. HEVC and AV1 remain
 Linux-only. Software preset and tune strings pass through unchanged, with limits
 of 128 and 256 bytes and no control characters. Slice count, minimum threads,
 QP, and NVENC controls remain part of the frozen configuration; each encoder
-validates and applies the controls it supports. Current encoders reject any
-non-default nested `nvenc_settings` with `nvenc_settings_unsupported` before
-capture allocation; preset, multipass and other scoped policy fields remain
-persisted but are not implemented in these backends. Default policy retains the
-existing native P1 encoding and disabled native multipass behavior.
+validates and applies the controls it supports. Video checks structural bounds
+on nested `nvenc_settings` and forwards the settings to the selected encoder in
+probe and open requests. The bundled encoders reject nondefault settings with
+`nvenc_settings_unsupported`. Their default policy retains native P1 encoding
+and disabled native multipass.
 
 Explicit `x11` and `kms` providers require their signed allowlist entries and
 validate the exact selected output against a fresh enumeration before opening.
@@ -364,14 +364,10 @@ property. Real hardware and emitted bitstreams remain unqualified.
 `configuration.amd_av1_latency_mode` accepts only `auto`, `none`,
 `power_saving`, `realtime`, and `lowest`. Omitted values default to `auto`, which
 is omitted from serialized configuration to preserve compatibility with older
-strict consumers. The stable setting ID is `global:amd_av1_latency_mode`;
-product-level persistence, project selection, and editor integration remain
-pending. This pipeline currently opens capture and H.264 MFT resources, with no
-native AMD AMF AV1 backend. It rejects every explicit non-`auto` value with
-`amd_av1_latency_mode_unsupported` before allocating a stream or requesting
-either lower resource. Encode configuration and the Windows open boundary also
-reject the setting. AMD AMF/AV1 support and the latency policy's effect remain
-pending.
+strict consumers. Video forwards explicit values to the selected provider in
+probe and open requests. The bundled encoders return
+`amd_av1_latency_mode_unsupported` for non-`auto` values. Integration of
+`global:amd_av1_latency_mode` and a bundled AMD AMF AV1 backend remains pending.
 
 Close first stops delivery, discards buffered packets, and returns `closing`.
 Status ceases to include the record after confirmed lower cleanup. A failed cleanup
@@ -666,6 +662,12 @@ output path carrying those agreed schemas end to end. Adding a provider alias
 does not remove those constraints. The generic binary transfer API supplies a
 buffer primitive; migrating this output path and validating its transport is
 separate integration work.
+
+When standard capture and encoder bindings are available, an unavailable
+source encoder with configured extension profiles and no standard encoder
+registration leaves Video ready for standard streams. Video reports that
+source unavailable for its explicit probes and opens. A source-only Video
+composition still requires its configured native source binding.
 
 Packet-boundary video streams additionally expose `startup_frame_readiness:true`
 and `startup_frame_ready` in their owned status entry. Readiness means the normal

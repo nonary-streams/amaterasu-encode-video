@@ -46,6 +46,11 @@ NV12 input serves 4:2:0.
 
 ## Build and selection
 
+A configured PyroWave library or device can be unavailable at startup. The
+encoder logs the availability reason and keeps the standard encoder service
+registered. PyroWave services and codec modes are omitted, and per-stream
+extension preflight falls back to standard negotiation.
+
 The native C API/bitstream are pinned to upstream
 `186f0393b77f7755953b5ecde994bb1cec2e4155` (API 0.6.0). API version alone does
 not identify the bitstream. The dependency helper verifies archive SHA-256,

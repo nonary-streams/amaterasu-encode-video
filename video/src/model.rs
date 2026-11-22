@@ -181,22 +181,7 @@ pub enum PortalSourceType {
     Window,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AmdAv1LatencyMode {
-    #[default]
-    Auto,
-    None,
-    PowerSaving,
-    Realtime,
-    Lowest,
-}
-
-impl AmdAv1LatencyMode {
-    fn is_auto(mode: &Self) -> bool {
-        *mode == Self::Auto
-    }
-}
+pub use amaterasu_module_sdk::AmdAv1LatencyMode;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -663,7 +648,7 @@ pub struct Configuration {
     pub nvenc_settings: amaterasu_module_sdk::NvencSettings,
     #[serde(default)]
     pub nvenc_spatial_aq: bool,
-    /// AMD AV1 latency policy. Current capture and H.264 MFT paths cannot apply it.
+    /// AMD AV1 latency policy interpreted by the selected encoder provider.
     #[serde(default, skip_serializing_if = "AmdAv1LatencyMode::is_auto")]
     pub amd_av1_latency_mode: AmdAv1LatencyMode,
 }
@@ -839,8 +824,7 @@ impl Configuration {
             && self.max_reference_frames <= 16
             && self.slices_per_frame >= 1
             && self.color_mode.is_default()
-            && self.amd_av1_latency_mode == AmdAv1LatencyMode::Auto
-            && self.nvenc_settings == amaterasu_module_sdk::NvencSettings::default()
+            && self.nvenc_settings.validate().is_ok()
             && self.sw_preset.is_none()
             && self.sw_tune.is_none()
     }
@@ -862,9 +846,7 @@ impl Configuration {
             && (100_000..=1_000_000_000).contains(&self.bitrate)
             && self.max_reference_frames <= 16
             && self.slices_per_frame >= 1
-            && self.amd_av1_latency_mode == AmdAv1LatencyMode::Auto
             && self.nvenc_settings.validate().is_ok()
-            && self.nvenc_settings == amaterasu_module_sdk::NvencSettings::default()
             && valid_software_option(&self.sw_preset, 128)
             && valid_software_option(&self.sw_tune, 256)
     }
@@ -878,6 +860,7 @@ fn valid_software_option(value: &Option<String>, maximum: usize) -> bool {
 
 #[derive(Clone, PartialEq)]
 pub struct OpenSpec {
+    pub capture_binding: Option<amaterasu_module_sdk::extension_api::CaptureBinding>,
     pub source_capture_context: Option<amaterasu_module_sdk::capture::SourceCaptureContext>,
     pub packet_boundaries: bool,
     pub operation_id: Option<String>,
@@ -987,6 +970,8 @@ enum OperationInput {
         capture_provider: Present<CaptureProvider>,
         #[serde(default)]
         capture: Present<CaptureMode>,
+        #[serde(default)]
+        capture_binding: Present<serde_json::Value>,
         #[serde(default)]
         constant_rate: Present<bool>,
         #[serde(default = "default_wgc_pacing_smoothing")]
@@ -1112,6 +1097,7 @@ impl<'de> Deserialize<'de> for Operation {
                 operation_id,
                 capture_provider,
                 capture,
+                capture_binding,
                 constant_rate,
                 wgc_pacing_smoothing,
                 minimum_fps_target,
@@ -1123,6 +1109,38 @@ impl<'de> Deserialize<'de> for Operation {
                 encoder_provider,
                 configuration,
             } => {
+                if let Some(binding) = capture_binding.0 {
+                    if capture_provider.0.is_some()
+                        || capture.0.is_some()
+                        || !output.is_empty()
+                        || source_capture_context.is_some()
+                    {
+                        return Err(serde::de::Error::custom(
+                            "exact capture cannot specify another source",
+                        ));
+                    }
+                    let binding = amaterasu_module_sdk::capture::decode_capture_binding(binding)
+                        .map_err(serde::de::Error::custom)?;
+                    return Ok(Self::OpenWithOptions {
+                        specification: Box::new(OpenSpec {
+                            capture_binding: Some(binding),
+                            source_capture_context: None,
+                            packet_boundaries,
+                            operation_id,
+                            provider: CaptureProvider::default(),
+                            auto_capture: false,
+                            constant_rate: constant_rate.0.unwrap_or(false),
+                            wgc_pacing_smoothing,
+                            minimum_fps_target,
+                            output,
+                            encoder,
+                            encoder_provider,
+                            source_id,
+                            encoder_options,
+                            configuration: *configuration,
+                        }),
+                    });
+                }
                 if let Some(source_id) = source_id {
                     let Some(encoder_provider) = encoder_provider else {
                         return Err(serde::de::Error::custom("source encoder provider required"));
@@ -1140,6 +1158,7 @@ impl<'de> Deserialize<'de> for Operation {
                             };
                         return Ok(Self::OpenWithOptions {
                             specification: Box::new(OpenSpec {
+                                capture_binding: None,
                                 packet_boundaries,
                                 operation_id,
                                 provider,
@@ -1192,6 +1211,7 @@ impl<'de> Deserialize<'de> for Operation {
                 if encoder_options.is_some() || source_capture_context.is_some() {
                     return Ok(Self::OpenWithOptions {
                         specification: Box::new(OpenSpec {
+                            capture_binding: None,
                             packet_boundaries,
                             operation_id,
                             provider,
@@ -1566,7 +1586,7 @@ mod tests {
 
         let mut explicit = legacy;
         explicit.amd_av1_latency_mode = AmdAv1LatencyMode::Realtime;
-        assert!(!explicit.validate());
+        assert!(explicit.validate());
     }
 
     #[test]

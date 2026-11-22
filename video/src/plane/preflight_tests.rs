@@ -116,11 +116,14 @@ unsafe extern "C" fn invoke(context: *mut c_void, input: BorrowedBytes, sink: Re
                         &mut output,
                     )
                 }
-            } else {
-                assert_eq!(service, ENCODE);
+            } else if service == ENCODE {
                 assert_eq!(contract, native_contracts::ENCODER);
                 output = fixture.encoder.cast();
                 STATUS_OK
+            } else {
+                assert_eq!(service, "fixture.optional-encoder/1");
+                assert_eq!(contract, native_contracts::ENCODER_PROVIDER);
+                MEDIA_UNSUPPORTED
             };
             if status == STATUS_OK {
                 let id = fixture.next.get() + 1;
@@ -153,7 +156,7 @@ unsafe extern "C" fn invoke(context: *mut c_void, input: BorrowedBytes, sink: Re
 
 #[test]
 fn unchanged_native_video_captures_old_prefix_with_or_without_preflight_decorator() {
-    for decorated in [false, true] {
+    for (decorated, extension_missing) in [(false, false), (true, false), (true, true)] {
         let reads = AtomicUsize::new(0);
         let encoded = AtomicUsize::new(0);
         let queries = Arc::new(AtomicUsize::new(0));
@@ -209,19 +212,55 @@ fn unchanged_native_video_captures_old_prefix_with_or_without_preflight_decorato
             },
         )]
         .into();
+        let mut source_providers = BTreeMap::new();
+        let mut consumers = BTreeMap::new();
+        if extension_missing {
+            let registration = serde_json::from_value(serde_json::json!({
+                "control_service":"fixture.optional-control/1", "native_service":"fixture.optional-encoder/1",
+                "source_ids":[1], "submitted":true,
+                "extension_profiles":[{
+                    "codec":{"namespace_id":7,"value":8,"schema":1},
+                    "framing":{"namespace_id":7,"value":9,"schema":1},
+                    "wire_selector":4,"payload_type":100,"encoding_name":"EXAMPLE"
+                }]
+            })).unwrap();
+            source_providers.insert("fixture".into(), registration);
+            consumers.insert("fixture".into(), "fixture.optional-consumer/1".into());
+            // Without a standard route the same source registration is required.
+            assert!(
+                NativePlane::bind(
+                    &runtime,
+                    Arc::new(Mutex::new(Queues::default())),
+                    &BTreeSet::new(),
+                    ENCODE,
+                    &BTreeMap::new(),
+                    &source_providers,
+                    &consumers,
+                    None,
+                    None,
+                )
+                .is_err()
+            );
+        }
         let mut plane = NativePlane::bind(
             &runtime,
             Arc::new(Mutex::new(Queues::default())),
             &[CaptureProvider::Vkms].into(),
             crate::plane::ENCODE,
             &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            &source_providers,
+            &consumers,
             None,
             None,
         )
         .unwrap()
         .with_source_preflight_routes(&runtime, &routes);
+        assert_eq!(
+            plane
+                .unavailable_extensions()
+                .contains("fixture.optional-control/1"),
+            extension_missing
+        );
         let ordinary =
             unsafe { plane.captures[&CaptureProvider::Vkms].table::<CaptureApiPrefix>() }.unwrap();
         assert_eq!(

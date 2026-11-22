@@ -1,7 +1,7 @@
 //! Adapter from the shared video control request to the codec's own configuration.
 use super::session::{CODEC, CODEC_HDR10, Configuration, Profile, RECORDS};
 use amaterasu_media::*;
-use amaterasu_module_sdk::ChromaSampling;
+use amaterasu_module_sdk::{ChromaSampling, NvencSettings};
 use serde_json::{Value, json};
 
 pub(super) fn project(payload: &Value) -> Result<Option<(Value, Value)>, &'static str> {
@@ -17,6 +17,22 @@ pub(super) fn project(payload: &Value) -> Result<Option<(Value, Value)>, &'stati
         return Err("encoder_identity_mismatch");
     }
     let original = &payload["configuration"];
+    if let Some(settings) = original.get("nvenc_settings") {
+        let settings: NvencSettings =
+            serde_json::from_value(settings.clone()).map_err(|_| "invalid_nvenc_settings")?;
+        settings.validate()?;
+        if settings != NvencSettings::default() {
+            return Err("nvenc_settings_unsupported");
+        }
+    }
+    if let Some(mode) = original.get("amd_av1_latency_mode") {
+        use crate::model::AmdAv1LatencyMode;
+        let mode: AmdAv1LatencyMode =
+            serde_json::from_value(mode.clone()).map_err(|_| "invalid_amd_av1_latency_mode")?;
+        if mode != AmdAv1LatencyMode::Auto {
+            return Err("amd_av1_latency_mode_unsupported");
+        }
+    }
     let profile = &original["extension_profile"];
     let codec = &profile["codec"];
     let ten_bit = codec["value"].as_u64() == Some(CODEC_HDR10.value);
@@ -227,6 +243,30 @@ fn original_range(payload: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_provider_rejects_tuning_it_cannot_apply() {
+        for (field, value, code) in [
+            (
+                "nvenc_settings",
+                json!({"nvenc_preset":7}),
+                "nvenc_settings_unsupported",
+            ),
+            (
+                "amd_av1_latency_mode",
+                json!("realtime"),
+                "amd_av1_latency_mode_unsupported",
+            ),
+        ] {
+            for action in ["probe_source", "open"] {
+                let mut payload = json!({
+                    "action":action, "encoder":{"clsid":"pyrowave"}, "configuration":{}
+                });
+                payload["configuration"][field] = value.clone();
+                assert_eq!(project(&payload).unwrap_err(), code);
+            }
+        }
+    }
+
     #[test]
     fn selected_video_requests_keep_exact_identity_and_clock() {
         let codec =

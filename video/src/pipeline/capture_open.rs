@@ -90,6 +90,30 @@ fn required_format(configuration: &Configuration) -> SourceFormat {
     }
 }
 
+pub(super) fn bound_format(
+    binding: &amaterasu_module_sdk::extension_api::CaptureBinding,
+    configuration: &Configuration,
+) -> Result<FormatProgress, &'static str> {
+    let format = required_format(configuration);
+    if binding.mode.hdr != (format.dynamic_range == DynamicRange::Hdr) {
+        return Err("capture_source_format_mismatch");
+    }
+    if !binding.mode.hdr
+        && configuration
+            .gpu_processing
+            .as_ref()
+            .is_some_and(|processing| processing.enabled && !processing.source_hdr_required)
+    {
+        return Ok(FormatProgress::Ready(None));
+    }
+    format
+        .validate()
+        .map_err(|_| "invalid_capture_source_format")?;
+    Ok(FormatProgress::Ready(
+        (format.bit_depth > 8).then_some(format),
+    ))
+}
+
 pub(super) fn format(
     selection: Option<&Selection>,
     provider: CaptureProvider,

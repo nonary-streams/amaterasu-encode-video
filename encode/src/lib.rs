@@ -60,12 +60,6 @@ impl ManagedModule for EncodeModule {
         };
         let settings: Settings =
             serde_json::from_value(payload).map_err(|_| "invalid encoder settings")?;
-        #[cfg(feature = "pyrowave")]
-        let pyrowave = settings
-            .pyrowave
-            .filter(|_| settings.enabled)
-            .map(|settings| pyrowave::Plugin::register(&runtime, settings))
-            .transpose()?;
         let (log_emitter, log_queue) = runtime.log_emitter();
         let shared = Arc::new(Mutex::new(sessions::Sessions::with_log_emitter(
             settings.enabled,
@@ -85,6 +79,12 @@ impl ManagedModule for EncodeModule {
                 &registration.factory,
             )?;
         }
+        #[cfg(feature = "pyrowave")]
+        let pyrowave = if let Some(settings) = settings.pyrowave.filter(|_| settings.enabled) {
+            pyrowave::Plugin::start_optional(&runtime, settings)?
+        } else {
+            None
+        };
         Ok(Self {
             preparation: preparation::Preparation::new(runtime.work_notifier())?,
             runtime,

@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default)]
 struct HostState {
+    settings: Value,
     incoming: std::collections::VecDeque<Response>,
     completed: std::collections::BTreeMap<u64, Value>,
     live: std::collections::BTreeSet<u64>,
     registered_factory: usize,
     registrations: usize,
+    logs: Vec<(String, String)>,
     published: Vec<(String, Value)>,
 }
 
@@ -33,7 +35,7 @@ unsafe extern "C" fn dispatch(
     let mut state = state.lock().unwrap();
     let response = match command {
         Command::GetSettings {} => Response::Result {
-            payload: json!({"enabled":true}),
+            payload: state.settings.clone(),
         },
         Command::Register { service } => {
             assert_eq!(service, SERVICE);
@@ -47,7 +49,13 @@ unsafe extern "C" fn dispatch(
             state.registrations += 1;
             Response::Ok
         }
-        Command::NotifyWorkReady {} | Command::Log { .. } => Response::Ok,
+        Command::NotifyWorkReady {} => Response::Ok,
+        Command::Log {
+            target, message, ..
+        } => {
+            state.logs.push((target, message));
+            Response::Ok
+        }
         Command::Publish { topic, payload } => {
             state.published.push((topic, payload));
             Response::Ok
@@ -77,8 +85,15 @@ unsafe extern "C" fn dispatch(
 
 impl Host {
     pub(super) fn start() -> (Self, EncodeModule) {
+        Self::start_with_settings(json!({"enabled":true}))
+    }
+
+    pub(super) fn start_with_settings(settings: Value) -> (Self, EncodeModule) {
         let host = Self {
-            state: Box::default(),
+            state: Box::new(Mutex::new(HostState {
+                settings,
+                ..Default::default()
+            })),
         };
         let endpoint = HostApi {
             header: AbiHeader::of::<HostApi>(),
@@ -90,6 +105,11 @@ impl Host {
         let module = EncodeModule::start(client).unwrap();
         host.assert_registration(&module);
         (host, module)
+    }
+
+    #[cfg(feature = "pyrowave")]
+    pub(super) fn logs(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().logs.clone()
     }
 
     pub(super) fn request(&self, module: &mut EncodeModule, payload: Value) -> Value {

@@ -15,8 +15,8 @@ mod stream_issues;
 
 use crate::{
     model::{
-        AmdAv1LatencyMode, CaptureProvider, Configuration, EncoderSelection, OpenSpec, Operation,
-        Settings, TouchSurface, error, is_owned_kwin_output, valid_minimum_fps_target,
+        CaptureProvider, Configuration, EncoderSelection, OpenSpec, Operation, Settings,
+        TouchSurface, error, is_owned_kwin_output, valid_minimum_fps_target,
     },
     plane::{
         ENCODE, FrameMetadata, FramePath, GeometryProgress, OwnedFrame, Plane, PresentationFailure,
@@ -110,6 +110,7 @@ struct Stream {
     packet_boundaries: bool,
     owner: String,
     provider: CaptureProvider,
+    capture_binding: Option<amaterasu_module_sdk::extension_api::CaptureBinding>,
     encoder_provider: Option<String>,
     encoder_service: String,
     source_id: Option<u64>,
@@ -618,6 +619,7 @@ pub struct Pipeline {
     default_encoder_service: String,
     encoder_providers: BTreeMap<String, String>,
     source_encoders: BTreeMap<String, crate::model::SourceEncoderRegistration>,
+    unavailable_extensions: BTreeSet<String>,
     encoder_consumers: BTreeSet<String>,
     drain_timeout: Duration,
     recent: VecDeque<(String, Value)>,
@@ -638,10 +640,10 @@ pub struct Pipeline {
     retired_issues: amaterasu_module_sdk::stream_lifecycle::StreamIssueOutbox,
 }
 
-fn initial_stage(provider: CaptureProvider, encoder: &EncoderSelection) -> Stage {
-    if provider == CaptureProvider::X11 {
+fn initial_stage(provider: CaptureProvider, encoder: &EncoderSelection, bound: bool) -> Stage {
+    if !bound && provider == CaptureProvider::X11 {
         Stage::X11Enumerate
-    } else if provider == CaptureProvider::Kms {
+    } else if !bound && provider == CaptureProvider::Kms {
         Stage::KmsEnumerate
     } else if matches!(encoder, EncoderSelection::Identity(_)) {
         Stage::Capture
@@ -672,6 +674,7 @@ impl Pipeline {
             default_encoder_service: settings.encoder_provider,
             encoder_providers: settings.external_encoder_providers,
             source_encoders: settings.source_encoder_providers,
+            unavailable_extensions: BTreeSet::new(),
             encoder_consumers: settings
                 .external_encoder_consumers
                 .keys()
@@ -694,6 +697,10 @@ impl Pipeline {
             report_stream_issues: false,
             retired_issues: Default::default(),
         }
+    }
+
+    pub fn set_unavailable_extensions(&mut self, unavailable: BTreeSet<String>) {
+        self.unavailable_extensions = unavailable;
     }
 
     pub fn handle(
@@ -742,6 +749,11 @@ impl Pipeline {
                         request,
                         error("encoder_extension_profile_not_allowed"),
                     );
+                } else if registration.is_some_and(|registration| {
+                    self.unavailable_extensions
+                        .contains(&registration.control_service)
+                }) {
+                    rpc::complete(send, request, error("encoder_source_unavailable"));
                 } else {
                     self.source_probes.begin(
                         request,
@@ -801,6 +813,7 @@ impl Pipeline {
                 caller,
                 request,
                 OpenSpec {
+                    capture_binding: None,
                     packet_boundaries,
                     operation_id,
                     provider: capture_provider,
@@ -833,6 +846,7 @@ impl Pipeline {
                 caller,
                 request,
                 OpenSpec {
+                    capture_binding: None,
                     packet_boundaries,
                     operation_id,
                     provider: CaptureProvider::default(),
@@ -939,19 +953,28 @@ impl Pipeline {
             rpc::complete(send, request, error(code));
             return;
         }
-        if specification.configuration.nvenc_settings
-            != amaterasu_module_sdk::NvencSettings::default()
-        {
-            rpc::complete(send, request, error("nvenc_settings_unsupported"));
-            return;
-        }
         let submitted_requested = specification.configuration.extension_profile.is_some()
             && specification
                 .encoder_provider
                 .as_ref()
                 .and_then(|alias| self.source_encoders.get(alias))
                 .is_some_and(|p| p.submitted);
-        if (specification.source_id.is_none() || submitted_requested)
+        if let Some(binding) = &specification.capture_binding {
+            if specification.source_id.is_some() && !submitted_requested {
+                rpc::complete(send, request, error("capture_binding_requires_capture"));
+                return;
+            }
+            let Some(provider) = self
+                .providers
+                .iter()
+                .copied()
+                .find(|provider| provider.service() == binding.capture_provider)
+            else {
+                rpc::complete(send, request, error("capture_provider_not_allowed"));
+                return;
+            };
+            specification.provider = provider;
+        } else if (specification.source_id.is_none() || submitted_requested)
             && let CaptureProvider::External(external) = specification.provider
         {
             let requested = CaptureProvider::External(external);
@@ -964,7 +987,8 @@ impl Pipeline {
                 specification.provider = resolved;
             }
         }
-        if (specification.source_id.is_none() || submitted_requested)
+        if specification.capture_binding.is_none()
+            && (specification.source_id.is_none() || submitted_requested)
             && specification.provider == CaptureProvider::Pipewire
         {
             // A sentinel is resolved by the trusted provider, which may restore
@@ -981,10 +1005,6 @@ impl Pipeline {
                 return;
             };
             specification.output = output;
-        }
-        if specification.configuration.amd_av1_latency_mode != AmdAv1LatencyMode::Auto {
-            rpc::complete(send, request, error("amd_av1_latency_mode_unsupported"));
-            return;
         }
         let encoder_service = if let Some(source_id) = specification.source_id {
             let registration = specification
@@ -1025,6 +1045,10 @@ impl Pipeline {
                 },
             }
         };
+        if self.unavailable_extensions.contains(&encoder_service) {
+            rpc::complete(send, request, error("encoder_source_unavailable"));
+            return;
+        }
         if specification.encoder_options.is_some() && specification.encoder_provider.is_none() {
             rpc::complete(
                 send,
@@ -1065,7 +1089,8 @@ impl Pipeline {
                 .as_ref()
                 .and_then(|alias| self.source_encoders.get(alias))
                 .is_some_and(|p| p.submitted);
-        if submitted_extension
+        if specification.capture_binding.is_none()
+            && submitted_extension
             && specification.provider == CaptureProvider::Pipewire
             && is_owned_kwin_output(&specification.output)
         {
@@ -1078,6 +1103,7 @@ impl Pipeline {
                 .is_some_and(|alias| self.encoder_consumers.contains(alias));
         let retained_specification = specification.clone();
         let OpenSpec {
+            capture_binding,
             packet_boundaries,
             operation_id,
             provider,
@@ -1106,7 +1132,7 @@ impl Pipeline {
                 configuration.validate()
             })
             || encoder.validate().is_err()
-            || (source_id.is_none() && output.is_empty())
+            || (source_id.is_none() && capture_binding.is_none() && output.is_empty())
             || output.len() > 512
             || output.chars().any(char::is_control)
         {
@@ -1164,7 +1190,8 @@ impl Pipeline {
             let mut stage = if source_id.is_some() && !submitted_extension {
                 Stage::Encoder
             } else {
-                initial_stage(provider, &encoder)
+                // Bound opens never enumerate or select another native output.
+                initial_stage(provider, &encoder, capture_binding.is_some())
             };
             let (encoder, encoder_index, _) = match encoder {
                 EncoderSelection::Identity(identity) => (Some(identity), None, Stage::Capture),
@@ -1178,7 +1205,7 @@ impl Pipeline {
                 &output,
                 self.providers.contains(&CaptureProvider::Vkms),
             );
-            if capture_selection.is_some() {
+            if capture_selection.is_some() || capture_binding.is_some() {
                 owned_capture.pin_provider(provider);
             }
             if self.require_frame_lease
@@ -1194,7 +1221,8 @@ impl Pipeline {
             {
                 stage = Stage::InspectEncoder;
             }
-            let fallback_provider = if capture_selection.is_none()
+            let fallback_provider = if capture_binding.is_none()
+                && capture_selection.is_none()
                 && auto_capture
                 && !constant_rate
                 && !self.require_frame_lease
@@ -1208,6 +1236,7 @@ impl Pipeline {
                 packet_boundaries,
                 owner: caller.into(),
                 provider,
+                capture_binding,
                 encoder_provider,
                 encoder_service,
                 source_id,
@@ -1579,7 +1608,8 @@ fn verify_stream_geometry(
     if matches!(
         stream.provider,
         CaptureProvider::Pipewire | CaptureProvider::Vkms
-    ) && stream.capture_output.starts_with("kwin:")
+    ) && (stream.capture_output.starts_with("kwin:")
+        || (stream.provider == CaptureProvider::Pipewire && stream.capture_binding.is_some()))
     {
         let Some(actual) = plane.geometry(stream.provider, capture)? else {
             return Ok(GeometryProgress::Busy);
@@ -2090,7 +2120,9 @@ fn advance(
             stream.cleanup("capture_source_preflight_timeout");
             return false;
         }
-        let preflight = if managed_preflight {
+        let preflight = if let Some(binding) = &stream.capture_binding {
+            capture_open::bound_format(binding, &stream.configuration)
+        } else if managed_preflight {
             capture_open::managed_format(
                 stream.provider,
                 &stream.capture_output,
@@ -2259,9 +2291,13 @@ fn request(stream: &Stream) -> (&str, Value) {
         Stage::Capture => {
             let mut request = json!({
                 "action":"open",
-                "output":stream.capture_output,
                 "operation_id":stream.capture_operation,
             });
+            if let Some(binding) = &stream.capture_binding {
+                request["capture_binding"] = json!(binding);
+            } else {
+                request["output"] = json!(stream.capture_output);
+            }
             if let Some(format) = stream.capture_source_format {
                 request["source_format"] = json!(format);
             }
@@ -2566,7 +2602,10 @@ fn apply_result(
                     })
                     .unwrap_or("unavailable");
                 stream.note_provider_code(provider_code);
-                stream.cleanup(code);
+                let rejection = (payload.get("ok").and_then(Value::as_bool) == Some(false))
+                    .then(|| encoder_policy_rejection(Some(provider_code)))
+                    .flatten();
+                stream.cleanup(rejection.unwrap_or(code));
             }
         }
         return false;
@@ -2714,7 +2753,7 @@ fn apply_result(
             }
         }
         Stage::Capture => {
-            let Some(capture) = payload.get("stream").and_then(Value::as_u64) else {
+            let Some(capture) = capture_reply_handle(stream, &payload) else {
                 stream.cleanup("invalid_capture_reply");
                 return false;
             };
@@ -2725,7 +2764,28 @@ fn apply_result(
                 stream.cleanup(code);
                 return false;
             }
-            stream.source_observation = match observed_capture(&payload) {
+            if let Some(binding) = &stream.capture_binding {
+                if let Err(code) =
+                    amaterasu_module_sdk::capture::decode_capture_observation(&payload, binding)
+                {
+                    stream.cleanup(code);
+                    return false;
+                }
+                if stream.capture_source_format.is_some()
+                    && payload["source_format"] != json!(stream.capture_source_format)
+                {
+                    stream.cleanup("capture_source_format_unconfirmed");
+                    return false;
+                }
+            }
+            let native_observation = if stream.capture_binding.is_none()
+                || stream.provider == CaptureProvider::Pipewire
+            {
+                observed_capture(&payload)
+            } else {
+                Ok(None)
+            };
+            stream.source_observation = match native_observation {
                 Ok(observation) => observation,
                 Err(code) => {
                     stream.cleanup(code);
@@ -2930,7 +2990,7 @@ fn apply_result(
             if missing {
                 return finish_cleanup(stream);
             } else {
-                let Some(capture) = payload.get("stream").and_then(Value::as_u64) else {
+                let Some(capture) = capture_reply_handle(stream, &payload) else {
                     failed_step(stream, "invalid_lookup");
                     return false;
                 };
@@ -2954,6 +3014,18 @@ fn apply_result(
     stream.stage = next;
     stream.retries = 0;
     false
+}
+
+fn capture_reply_handle(stream: &Stream, payload: &Value) -> Option<u64> {
+    let capture = payload.get("stream")?.as_u64()?;
+    if stream.capture_binding.is_some()
+        && (capture == 0
+            || payload["operation_id"].as_str() != Some(stream.capture_operation.as_str())
+            || stream.capture.is_some_and(|known| known != capture))
+    {
+        return None;
+    }
+    Some(capture)
 }
 
 fn begin_encoder_probe(stream: &mut Stream) -> bool {
@@ -3508,15 +3580,27 @@ fn resolve_encoder_selection_for(
             "yuv444"
         };
         let sampling_supported = !requested_444 || external || entry[capability] == true;
+        let claims_format = if configuration.video_stream_format.bit_depth == 10 {
+            let range = match configuration.video_stream_format.dynamic_range {
+                amaterasu_module_sdk::DynamicRange::Sdr => {
+                    entry["sdr10"] == true
+                        || (!external && crate::encoder_catalog::legacy_cuda_sdr10(entry))
+                }
+                amaterasu_module_sdk::DynamicRange::Hdr => entry["hdr10"] == true,
+            };
+            range && (!requested_444 || entry[capability] == true)
+        } else {
+            true
+        };
         if is_hardware && sampling_supported {
             if codec == codec_name(configuration.codec) {
-                hardware.push((identity.clone(), accepts_dmabuf));
+                hardware.push((identity.clone(), accepts_dmabuf, claims_format));
             }
         } else if sampling_supported
             && (external || identity.clsid == software_encoder_id(configuration.codec))
             && codec == codec_name(configuration.codec)
         {
-            software.push((identity.clone(), accepts_dmabuf));
+            software.push((identity.clone(), accepts_dmabuf, claims_format));
         }
         identities.push(identity);
     }
@@ -3552,17 +3636,23 @@ fn resolve_encoder_selection_for(
             accepts_dmabuf: encoder_accepts_dmabuf(&entries[index as usize]),
         });
     }
-    let supported = |(identity, _): &(EncoderIdentity, bool)| {
-        external || encoder_supports_configuration(identity, configuration)
-    };
-    let dmabuf_hardware = hardware
+    hardware
         .iter()
-        .filter(|candidate| prefer_dmabuf && candidate.1)
-        .find(|candidate| supported(candidate));
-    dmabuf_hardware
-        .or_else(|| hardware.iter().find(|candidate| supported(candidate)))
-        .or_else(|| software.iter().find(|candidate| supported(candidate)))
-        .map(|(identity, accepts_dmabuf)| EncoderChoice {
+        .map(|candidate| (candidate, true))
+        .chain(software.iter().map(|candidate| (candidate, false)))
+        .filter(|((identity, _, _), _)| {
+            external || encoder_supports_configuration(identity, configuration)
+        })
+        // Prefer exact inventory support before capture-path affinity. The
+        // selected provider must still pass the configuration probe.
+        .min_by_key(|((_, accepts_dmabuf, claims_format), is_hardware)| {
+            (
+                !claims_format,
+                !is_hardware,
+                !(prefer_dmabuf && *is_hardware && *accepts_dmabuf),
+            )
+        })
+        .map(|((identity, accepts_dmabuf, _), _)| EncoderChoice {
             identity: identity.clone(),
             accepts_dmabuf: *accepts_dmabuf,
         })
@@ -3615,6 +3705,9 @@ fn encoder_selection_error(reason: Option<&str>) -> &'static str {
 }
 
 fn encoder_failure_code(reason: Option<&str>) -> &'static str {
+    if let Some(rejection) = encoder_policy_rejection(reason) {
+        return rejection;
+    }
     match reason {
         Some(
             "disabled"
@@ -3636,6 +3729,14 @@ fn encoder_failure_code(reason: Option<&str>) -> &'static str {
             | "hevc_headers_unsupported",
         ) => "hevc_encoder_unavailable",
         _ => "encoder_failed",
+    }
+}
+
+fn encoder_policy_rejection(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("nvenc_settings_unsupported") => Some("nvenc_settings_unsupported"),
+        Some("amd_av1_latency_mode_unsupported") => Some("amd_av1_latency_mode_unsupported"),
+        _ => None,
     }
 }
 
@@ -3663,6 +3764,32 @@ mod integration_contract_tests {
         entry["yuv444"] = json!(true);
         let available = json!({"ok":true,"enabled":true,"encoders":[entry]});
         assert!(select(None, &configuration, &available).is_ok());
+    }
+
+    #[test]
+    fn auto_selects_replacement_that_claims_the_negotiated_ten_bit_range() {
+        let mut configuration = default_configuration();
+        configuration.codec = VideoCodec::Hevc;
+        configuration.video_stream_format.codec = amaterasu_module_sdk::VideoCodec::Hevc;
+        configuration.video_stream_format.bit_depth = 10;
+
+        let mut hdr = description("replacement.hdr", "HDR only", true);
+        hdr["codec"] = json!("hevc");
+        hdr["inputs"] = json!(["dmabuf"]);
+        hdr["hdr10"] = json!(true);
+        let mut sdr = description("replacement.sdr", "SDR only", true);
+        sdr["codec"] = json!("hevc");
+        sdr["sdr10"] = json!(true);
+        let payload = json!({"ok":true,"enabled":true,"encoders":[hdr,sdr]});
+        for (range, expected) in [
+            (amaterasu_module_sdk::DynamicRange::Sdr, "replacement.sdr"),
+            (amaterasu_module_sdk::DynamicRange::Hdr, "replacement.hdr"),
+        ] {
+            configuration.video_stream_format.dynamic_range = range;
+            let choice =
+                resolve_encoder_selection_for(None, &configuration, &payload, true, true).unwrap();
+            assert_eq!(choice.identity.clsid, expected);
+        }
     }
 
     fn default_configuration() -> Configuration {

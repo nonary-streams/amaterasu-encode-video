@@ -603,21 +603,25 @@ fn disabled_pyrowave_never_loads_the_native_library_or_registers_its_services() 
     assert!(module.pyrowave.is_none());
 }
 #[test]
-fn enabled_pyrowave_fails_startup_on_a_missing_or_relative_library() {
-    for path in ["/missing/pyrowave.so", "relative-library.so"] {
-        let state = Box::new(Mutex::new(Endpoint {
-            settings: json!({"enabled":true,"pyrowave":{"library_path":path,"gpu_only":false}}),
-            ..Default::default()
-        }));
-        let endpoint = HostApi {
-            header: AbiHeader::of::<HostApi>(),
-            context: (&*state as *const Mutex<Endpoint>).cast_mut().cast(),
-            invoke: dispatch,
-        };
-        // SAFETY: boxed endpoint remains live for the attempted module startup.
-        assert!(EncodeModule::start(unsafe { RuntimeClient::from_endpoint(endpoint) }).is_err());
-        assert!(state.lock().unwrap().factories.is_empty());
-    }
+fn relative_pyrowave_library_keeps_only_the_standard_factory() {
+    let state = Box::new(Mutex::new(Endpoint {
+        settings: json!({"enabled":true,"pyrowave":{
+            "library_path":"relative-library.so", "gpu_only":false, "transport_enabled":true
+        }}),
+        ..Default::default()
+    }));
+    let endpoint = HostApi {
+        header: AbiHeader::of::<HostApi>(),
+        context: (&*state as *const Mutex<Endpoint>).cast_mut().cast(),
+        invoke: dispatch,
+    };
+    // SAFETY: boxed endpoint remains live through module destruction.
+    let module = EncodeModule::start(unsafe { RuntimeClient::from_endpoint(endpoint) }).unwrap();
+    assert!(module.pyrowave.is_none());
+    assert!(module.transport_extensions().is_none());
+    let state = state.lock().unwrap();
+    assert_eq!(state.factories.len(), 1);
+    assert!(state.factories.contains_key(crate::SERVICE));
 }
 
 #[cfg(feature = "pyrowave-gpu")]

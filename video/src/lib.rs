@@ -69,36 +69,42 @@ impl ManagedModule for Video {
         let mut queues = queue::Queues::default();
         queues.trace_frames(frame_trace);
         let queues = Arc::new(Mutex::new(queues));
-        let plane: Box<dyn Plane> = if settings.enabled {
-            Box::new(
-                NativePlane::bind(
-                    &runtime,
-                    queues.clone(),
-                    &settings.resolved_providers(),
-                    &settings.encoder_provider,
-                    &settings.external_encoder_providers,
-                    &settings.source_encoder_providers,
-                    &settings.external_encoder_consumers,
-                    settings.cpu_processor_service.as_deref(),
-                    settings.gpu_processor_service.as_deref(),
-                )?
-                .with_cpu_frame_fit(
-                    &runtime,
-                    settings.cpu_frame_fit_capture,
-                    settings.cpu_frame_fit_service.as_deref(),
-                )
-                .with_resource_processor(&runtime, settings.resource_processor_service.as_deref())?
-                .with_source_preflight_routes(
-                    &runtime,
-                    &settings.resolved_source_preflight_routes(),
-                )
-                .with_frame_trace(frame_trace)
-                .with_required_frame_leases(settings.require_frame_lease)
-                .with_gpu_processor_opt_in(settings.gpu_processor_opt_in)
-                .with_processing_frame_settings(settings.processing_frame_settings.clone()),
+        let (plane, unavailable_extensions): (Box<dyn Plane>, _) = if settings.enabled {
+            let plane = NativePlane::bind(
+                &runtime,
+                queues.clone(),
+                &settings.resolved_providers(),
+                &settings.encoder_provider,
+                &settings.external_encoder_providers,
+                &settings.source_encoder_providers,
+                &settings.external_encoder_consumers,
+                settings.cpu_processor_service.as_deref(),
+                settings.gpu_processor_service.as_deref(),
+            )?
+            .with_cpu_frame_fit(
+                &runtime,
+                settings.cpu_frame_fit_capture,
+                settings.cpu_frame_fit_service.as_deref(),
             )
+            .with_resource_processor(&runtime, settings.resource_processor_service.as_deref())?
+            .with_source_preflight_routes(&runtime, &settings.resolved_source_preflight_routes())
+            .with_frame_trace(frame_trace)
+            .with_required_frame_leases(settings.require_frame_lease)
+            .with_gpu_processor_opt_in(settings.gpu_processor_opt_in)
+            .with_processing_frame_settings(settings.processing_frame_settings.clone());
+            let unavailable_extensions = plane.unavailable_extensions().clone();
+            for service in &unavailable_extensions {
+                let _ = runtime.log(
+                    amaterasu_module_sdk::LogLevel::Warning,
+                    "video.encoder",
+                    &format!(
+                        "extension encoder unavailable service={service} fallback=standard_codecs"
+                    ),
+                );
+            }
+            (Box::new(plane), unavailable_extensions)
         } else {
-            Box::new(Disabled)
+            (Box::new(Disabled), Default::default())
         };
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(|_| "video entropy unavailable")?;
@@ -109,6 +115,7 @@ impl ManagedModule for Video {
             format!("{:016x}", u64::from_le_bytes(random)),
             queues.clone(),
         );
+        pipeline.set_unavailable_extensions(unavailable_extensions);
         pipeline.enable_stream_issue_reports();
         let unit_factory = unit_service
             .as_ref()

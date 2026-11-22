@@ -70,6 +70,7 @@ fn describe(device: &DeviceRecord, codec: Codec) -> Option<EncoderDescription> {
     if device.dmabuf_import {
         inputs.push("dmabuf");
     }
+    let ten_bit_encode = codec != Codec::H264 && caps.hdr10;
     Some(EncoderDescription {
         identity: EncoderIdentity {
             clsid: codec.clsid(),
@@ -81,7 +82,10 @@ fn describe(device: &DeviceRecord, codec: Codec) -> Option<EncoderDescription> {
         hardware: true,
         vendor_id: Some(NVIDIA_VENDOR_ID),
         capabilities: DescriptionCapabilities {
-            hdr10: codec != Codec::H264 && caps.hdr10 && device.dmabuf_import,
+            // The native capability tests ten-bit input and encoding. SDR
+            // can also use CPU input, so it does not require DMA-BUF import.
+            hdr10: ten_bit_encode && device.dmabuf_import,
+            sdr10: ten_bit_encode,
             yuv444: caps.yuv444,
             yuv444_10bit: caps.yuv444_10bit && device.dmabuf_import,
             inputs,
@@ -170,6 +174,9 @@ mod tests {
                 .iter()
                 .all(|entry| entry.capabilities.inputs == ["cpu"])
         );
+        assert!(!published[0].capabilities.sdr10);
+        assert!(published[1].capabilities.sdr10);
+        assert!(!published[1].capabilities.hdr10);
     }
 
     #[test]

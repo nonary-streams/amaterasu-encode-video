@@ -20,6 +20,7 @@ struct Pending {
     owner: String,
     stream: u64,
     capture: u64,
+    provider: CaptureProvider,
     operation: String,
     output: String,
     command: Command,
@@ -82,9 +83,10 @@ impl Control {
         };
         let Some(capture) = stream.capture.filter(|_| {
             stream.stage == Stage::Running
-                && stream.provider == CaptureProvider::Pipewire
-                && stream.capture_output.starts_with("kwin:")
-                && stream.source_id.is_none()
+                && (stream.capture_binding.is_some()
+                    || (stream.provider == CaptureProvider::Pipewire
+                        && stream.capture_output.starts_with("kwin:")
+                        && stream.source_id.is_none()))
         }) else {
             rpc::complete(send, parent, error("capture_observation_unavailable"));
             return;
@@ -106,6 +108,7 @@ impl Control {
             owner: owner.into(),
             stream: stream_id,
             capture,
+            provider: stream.provider,
             operation,
             output: stream.capture_output.clone(),
             command,
@@ -226,20 +229,26 @@ fn verified(streams: &BTreeMap<u64, Stream>, pending: &Pending, payload: &Value)
     let stream = streams.get(&pending.stream)?;
     if stream.owner != pending.owner
         || stream.stage != Stage::Running
-        || stream.provider != CaptureProvider::Pipewire
+        || stream.provider != pending.provider
         || stream.capture != Some(pending.capture)
         || stream.capture_operation != pending.operation
         || stream.capture_output != pending.output
         || payload["ok"] != true
         || payload["stream"].as_u64() != Some(pending.capture)
         || payload["operation_id"].as_str() != Some(pending.operation.as_str())
-        || payload["output"].as_str() != Some(pending.output.as_str())
     {
         return None;
     }
-    let observed = observed_capture(payload).ok()??;
-    if pending.output.strip_prefix("kwin:") != Some(observed.output_name.as_str()) {
-        return None;
-    }
+    let observed = if let Some(binding) = &stream.capture_binding {
+        amaterasu_module_sdk::capture::decode_capture_observation(payload, binding).ok()?
+    } else {
+        let observed = observed_capture(payload).ok()??;
+        if payload["output"].as_str() != Some(pending.output.as_str())
+            || pending.output.strip_prefix("kwin:") != Some(observed.output_name.as_str())
+        {
+            return None;
+        }
+        json!(observed)
+    };
     Some(json!({"ok":true,"stream":pending.stream,"observed_capture":observed}))
 }

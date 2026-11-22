@@ -1,5 +1,6 @@
 //! Idle enumeration of the same control service used by a regular Video Open.
 use crate::model::{Settings, error};
+use crate::plane::ENCODE;
 use amaterasu_module_sdk::{Command, Response, RuntimeClient};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -131,7 +132,14 @@ impl Catalog {
             _ => return,
         }
         let pending = self.pending.take().expect("settled catalog read");
-        let reply = pending.result.expect("catalog result observed");
+        let mut reply = pending.result.expect("catalog result observed");
+        if self.service == ENCODE
+            && let Some(entries) = reply.get_mut("encoders").and_then(Value::as_array_mut)
+        {
+            for entry in entries.iter_mut().filter(|entry| legacy_cuda_sdr10(entry)) {
+                entry["sdr10"] = json!(true);
+            }
+        }
         if reply["ok"] == true && (reply["enabled"] == false || reply["encoders"].is_array()) {
             self.snapshot = Some(reply);
             self.next = Instant::now() + REFRESH;
@@ -141,11 +149,38 @@ impl Catalog {
     }
 }
 
+/// The stock CUDA provider's earlier hdr10 field came from the native
+/// ten-bit input/encode check shared by its SDR and HDR implementations.
+pub(crate) fn legacy_cuda_sdr10(entry: &Value) -> bool {
+    entry.get("sdr10").is_none()
+        && entry["hdr10"] == true
+        && matches!(
+            (entry["codec"].as_str(), entry["identity"]["clsid"].as_str()),
+            (Some("hevc"), Some("amaterasu.hardware.nvenc-cuda.hevc"))
+                | (Some("av1"), Some("amaterasu.hardware.nvenc-cuda.av1"))
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use amaterasu_module_sdk::abi::{self, AbiHeader, BorrowedBytes, HostApi, ReplySink};
     use std::{ffi::c_void, sync::Mutex};
+
+    #[test]
+    fn only_legacy_stock_ten_bit_evidence_can_supply_missing_sdr_field() {
+        let mut entry = json!({
+            "codec": "hevc",
+            "identity": {"clsid": "amaterasu.hardware.nvenc-cuda.hevc"},
+            "hdr10": true
+        });
+        assert!(legacy_cuda_sdr10(&entry));
+        entry["sdr10"] = json!(false);
+        assert!(!legacy_cuda_sdr10(&entry));
+        entry.as_object_mut().unwrap().remove("sdr10");
+        entry["identity"]["clsid"] = json!("replacement.hevc");
+        assert!(!legacy_cuda_sdr10(&entry));
+    }
 
     #[test]
     fn selected_encoder_supplies_catalog_and_retains_it_until_result_release() {
