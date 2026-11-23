@@ -1614,7 +1614,13 @@ impl NativePlane {
         match status {
             STATUS_OK => Ok(Progress {
                 submitted: true,
-                submitted_source_sequence: Some(bridge.last_accepted_sequence()),
+                submitted_source_sequence: Some(bridge.last_accepted().output_sequence),
+                dmabuf_presentation: input
+                    .configuration
+                    .extension_profile
+                    .as_ref()
+                    .map(|_| bridge.last_accepted().capture_sequence),
+                repeat_attempted: !input.capture_due && input.repeat_due,
                 capture_frame_count: 1,
                 ..Progress::default()
             }),

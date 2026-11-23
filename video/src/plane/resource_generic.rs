@@ -153,6 +153,12 @@ fn valid_clock_metadata(clock: &amaterasu_media::FrameClockMetadata) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AcceptedFrame {
+    pub capture_sequence: u64,
+    pub output_sequence: u64,
+}
+
 struct Delivery<'a> {
     consumer: &'a FrameResourceConsumerApi,
     stream: u64,
@@ -161,7 +167,7 @@ struct Delivery<'a> {
     flags: u32,
     expected_epoch: [u8; 16],
     last_sequence: u64,
-    accepted_sequence: Option<u64>,
+    accepted: Option<AcceptedFrame>,
     calls: u32,
     result: Status,
     invalid: bool,
@@ -228,7 +234,10 @@ unsafe extern "C" fn deliver(context: *mut c_void, frame: *const CaptureResource
         )
     };
     if state.result == STATUS_OK {
-        state.accepted_sequence = Some(presented.sequence);
+        state.accepted = Some(AcceptedFrame {
+            capture_sequence: frame.sequence,
+            output_sequence: presented.sequence,
+        });
     }
     state.result
 }
@@ -244,7 +253,7 @@ pub(super) struct ResourceBridge {
     retired: bool,
     required: u32,
     expected_epoch: [u8; 16],
-    last_sequence: u64,
+    last_accepted: AcceptedFrame,
     thread: PhantomData<Rc<()>>,
 }
 
@@ -267,13 +276,13 @@ impl ResourceBridge {
             retired: false,
             required,
             expected_epoch: expected_host_epoch,
-            last_sequence: 0,
+            last_accepted: AcceptedFrame::default(),
             thread: PhantomData,
         })
     }
 
-    pub(super) fn last_accepted_sequence(&self) -> u64 {
-        self.last_sequence
+    pub(super) fn last_accepted(&self) -> AcceptedFrame {
+        self.last_accepted
     }
 
     pub(super) fn is_retired(&self) -> bool {
@@ -478,8 +487,8 @@ impl ResourceBridge {
             offer,
             flags,
             expected_epoch: self.expected_epoch,
-            last_sequence: self.last_sequence,
-            accepted_sequence: None,
+            last_sequence: self.last_accepted.output_sequence,
+            accepted: None,
             calls: 0,
             result: STATUS_OK,
             invalid: false,
@@ -507,8 +516,8 @@ impl ResourceBridge {
             unsafe { self.cancel(consumer) };
             return Err(ConnectionError::Stale);
         }
-        if let Some(sequence) = delivery.accepted_sequence {
-            self.last_sequence = sequence;
+        if let Some(frame) = delivery.accepted {
+            self.last_accepted = frame;
         }
         Ok(status)
     }
@@ -702,7 +711,7 @@ mod tests {
             flags: 0,
             expected_epoch: [1; 16],
             last_sequence: 0,
-            accepted_sequence: None,
+            accepted: None,
             calls: 0,
             result: STATUS_OK,
             invalid: false,
@@ -786,7 +795,7 @@ mod tests {
                 flags: 0,
                 expected_epoch: [1; 16],
                 last_sequence: sequence - 1,
-                accepted_sequence: None,
+                accepted: None,
                 calls: 0,
                 result: STATUS_OK,
                 invalid: false,
@@ -801,7 +810,13 @@ mod tests {
                 unsafe { deliver((&mut delivery as *mut Delivery<'_>).cast(), &frame) },
                 STATUS_OK
             );
-            assert_eq!(delivery.accepted_sequence, Some(sequence));
+            assert_eq!(
+                delivery.accepted,
+                Some(AcceptedFrame {
+                    capture_sequence: 91,
+                    output_sequence: sequence
+                })
+            );
             assert!(!delivery.invalid);
             assert_eq!(consumer.seen_sequence, sequence);
             assert_eq!(consumer.seen_timestamp, 1000 + sequence * 100);
@@ -1114,7 +1129,7 @@ mod tests {
             Ok(STATUS_OK)
         );
         assert_eq!(consumer.submitted, 1);
-        assert_eq!(connection.last_accepted_sequence(), 1);
+        assert_eq!(connection.last_accepted().output_sequence, 1);
         assert_eq!(consumer.cancelled, 0);
         producer.stale = true;
         std::hint::black_box(&producer);

@@ -463,3 +463,127 @@ fn capture_readiness_preserves_presentation_pacing_and_the_frame_rate_cap() {
         "no timer read or repeat is introduced without a new presentation"
     );
 }
+
+#[cfg(feature = "submitted-extensions")]
+#[test]
+fn submitted_resource_timestamps_preserve_capture_spacing_when_the_worker_wakes_unevenly() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
+    plane.presentation_api = true;
+    let start_us = pipeline.streams[&1].last_output_timestamp_us.unwrap_or(0) + 100_000;
+    let mut output = Vec::new();
+    // These first two gaps came from the same three frames on the 4K120 host.
+    // The final frame checks a genuine change to a lower source rate.
+    for (sequence, capture_us, wake_us) in [
+        (91, 1_000_000, 0),
+        (92, 1_008_334, 10_624),
+        (93, 1_016_669, 15_938),
+        (94, 1_050_003, 50_900),
+    ] {
+        let stream = pipeline.streams.get_mut(&1).unwrap();
+        stream.opened_at = Instant::now() - Duration::from_micros(start_us + wake_us);
+        idle_timers(stream);
+        open_rate_cap(stream);
+        present(&mut plane, sequence, capture_us);
+        let (captured, _, _, timestamp_us) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+        assert!(captured);
+        output.push(timestamp_us);
+    }
+    let intervals: Vec<_> = output.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(intervals, [8_334, 8_335, 33_334]);
+}
+
+#[cfg(feature = "submitted-extensions")]
+#[test]
+fn submitted_resources_pick_up_presentations_between_timer_slots() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    assert_eq!(stream.frame_path, FramePath::Generic);
+    idle_timers(stream);
+    open_rate_cap(stream);
+    plane.presentation_api = true;
+    present(&mut plane, 91, 1_000_000);
+
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    open_rate_cap(stream);
+    idle_timers(stream);
+    let (capture, _, repeat, _) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+    assert!(
+        !capture && !repeat,
+        "an accepted capture is not fresh twice"
+    );
+
+    pipeline.streams.get_mut(&1).unwrap().next_repeat_at = Some(Instant::now());
+    let (capture, _, repeat, _) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+    assert!(
+        !capture && repeat,
+        "idle source still gets its configured keepalive"
+    );
+    assert_eq!(counters(&pipeline), (1, 1, 0));
+
+    hold_rate_cap(pipeline.streams.get_mut(&1).unwrap());
+    present(&mut plane, 92, 1_005_000);
+    assert!(!pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    open_rate_cap(pipeline.streams.get_mut(&1).unwrap());
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+
+    plane.presentation_api = false;
+    present(&mut plane, 93, 1_025_000);
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    open_rate_cap(stream);
+    idle_timers(stream);
+    assert!(!pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    pipeline.streams.get_mut(&1).unwrap().next_frame = Instant::now();
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+}
+
+#[cfg(feature = "submitted-extensions")]
+#[test]
+fn submitted_resource_timer_fallback_reports_after_capture_and_resumes_presentations() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
+    pipeline.enable_stream_issue_reports();
+    plane.presentation_api = true;
+    present(&mut plane, 91, 1_000_000);
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    idle_timers(stream);
+    open_rate_cap(stream);
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+
+    plane.presentation_query_error = Some("capture_failed");
+    let operation = pipeline.streams[&1].operation.clone();
+    let fallback_reports = |runtime: &Runtime| {
+        runtime
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(command,
+                    Command::Publish { payload, .. }
+                        if payload["operation"] == operation
+                            && payload["code"] == "presentation_timing_unavailable"
+                            && payload["caused_by"] == "capture"
+                            && payload["reason"] == "capture_failed"
+                            && payload["fallback"] == "timer_pacing"
+                )
+            })
+            .count()
+    };
+    idle_timers(pipeline.streams.get_mut(&1).unwrap());
+    assert!(!pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    assert_eq!(fallback_reports(&runtime), 0);
+    let submitted = pipeline.streams[&1].submitted;
+    for _ in 0..2 {
+        pipeline.streams.get_mut(&1).unwrap().next_frame = Instant::now();
+        assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    }
+    assert_eq!(pipeline.streams[&1].submitted, submitted + 2);
+    assert_eq!(status(&pipeline)["pacing"], "timer");
+    assert_eq!(fallback_reports(&runtime), 1);
+
+    plane.presentation_query_error = None;
+    let stream = pipeline.streams.get_mut(&1).unwrap();
+    idle_timers(stream);
+    open_rate_cap(stream);
+    present(&mut plane, 94, 1_050_000);
+    assert!(pump_once(&mut pipeline, &mut runtime, &mut plane).0);
+    assert_eq!(status(&pipeline)["pacing"], "presentation");
+}

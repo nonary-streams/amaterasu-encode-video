@@ -459,6 +459,7 @@ struct FakePlane {
     /// Newest completed presentation; sequence zero means none yet.
     presentation: amaterasu_media::PresentationStatus,
     presentation_queries: usize,
+    presentation_query_error: Option<&'static str>,
     event_api: bool,
     notices: VecDeque<amaterasu_module_sdk::capture::CaptureNotice>,
     swap_decisions: Vec<(u64, u64, amaterasu_module_sdk::capture::SwapDecision)>,
@@ -633,6 +634,9 @@ impl Plane for FakePlane {
     ) -> Result<crate::plane::PresentationQuery, &'static str> {
         use crate::plane::PresentationQuery;
         self.presentation_queries += 1;
+        if let Some(reason) = self.presentation_query_error {
+            return Err(reason);
+        }
         Ok(if !self.presentation_api {
             PresentationQuery::Unavailable
         } else if self.presentation.sequence == 0 {
@@ -657,7 +661,9 @@ impl Plane for FakePlane {
             input.timestamp_us,
         ));
         self.frame_paths.push(input.frame_path);
-        let gpu = input.frame_path == crate::plane::FramePath::DmaBuf;
+        let gpu = input.frame_path == FramePath::DmaBuf
+            || (input.frame_path == FramePath::Generic
+                && input.configuration.extension_profile.is_some());
         if gpu
             && input.capture_due
             && let Some(reason) = self.dmabuf_fallback_once.take()
@@ -6755,9 +6761,8 @@ fn the_same_source_format_consumer_accepts_independently_selected_replacement_pr
     }
 }
 
-#[test]
 #[cfg(feature = "submitted-extensions")]
-fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
+fn submitted_extension_stream() -> (Pipeline, Runtime, FakePlane) {
     use amaterasu_contracts::media_profile::{FormatId, VideoProfile};
     let profile = VideoProfile {
         codec: FormatId {
@@ -6819,6 +6824,13 @@ fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
     );
     tick(&mut pipeline, &mut runtime, &mut plane, 12);
     assert_eq!(pipeline.streams[&1].stage, Stage::Running);
+    (pipeline, runtime, plane)
+}
+
+#[test]
+#[cfg(feature = "submitted-extensions")]
+fn submitted_extension_keeps_capture_and_closes_it_after_encoder_retirement() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
     assert!(runtime.commands.iter().any(|command| matches!(command,Command::Request{service,payload,..} if service==CAPTURE && payload["action"]=="open")));
     assert!(
         runtime
