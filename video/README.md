@@ -139,11 +139,13 @@ Presentation pacing works as follows on every module tick:
   so a source that has not presented yet still produces a first frame;
 - encoder backpressure drops a delivered presentation like a busy CPU frame; the
   next presentation or keepalive repeat replaces it;
-- fresh pushes are stamped from the presentation timestamp, mapped onto the
-  stream clock, so variable (VRR) cadence survives. A provider timestamp of
+- fresh pushes use the capture presentation timestamp on the stream clock,
+  including when video submits resources to a negotiated encoder. Worker wake
+  timing can vary while successive capture presentations stay evenly spaced.
+  A provider timestamp of
   zero, one that regresses, one more than a frame ahead of its observation, or
   one more than 200 ms behind re-anchors the mapping. Output timestamps stay
-  strictly monotonic; repeats use the stream clock;
+  strictly monotonic. Repeats use the current stream time.
 - `MEDIA_UNSUPPORTED` from the query returns the stream to timer pacing, and any
   other query failure is a capture failure.
 

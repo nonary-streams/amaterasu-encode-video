@@ -1748,9 +1748,9 @@ fn pump(
     } else {
         stream.repeat_due(now)
     };
-    // Negotiated resource encoders timestamp the output at host submission.
-    // Keep that clock independent of the presentation that woke the worker.
-    let frame_clock = if trigger == CaptureTrigger::Presentation && !stream.submitted_resources() {
+    // A fresh presentation supplies the cadence for every encoder. Timer
+    // probes and repeats use the stream clock because they have no new presentation.
+    let frame_clock = if trigger == CaptureTrigger::Presentation {
         let presented_us = stream
             .presentation
             .fresh_timestamp(stream.stream_clock_us(now), frame_interval);

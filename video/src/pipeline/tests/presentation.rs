@@ -497,6 +497,34 @@ fn capture_readiness_preserves_presentation_pacing_and_the_frame_rate_cap() {
 
 #[cfg(feature = "submitted-extensions")]
 #[test]
+fn submitted_resource_timestamps_preserve_capture_spacing_when_the_worker_wakes_unevenly() {
+    let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
+    plane.presentation_api = true;
+    let start_us = pipeline.streams[&1].last_output_timestamp_us.unwrap_or(0) + 100_000;
+    let mut output = Vec::new();
+    // These first two gaps came from the same three frames on the 4K120 host.
+    // The final frame checks a genuine change to a lower source rate.
+    for (sequence, capture_us, wake_us) in [
+        (91, 1_000_000, 0),
+        (92, 1_008_334, 10_624),
+        (93, 1_016_669, 15_938),
+        (94, 1_050_003, 50_900),
+    ] {
+        let stream = pipeline.streams.get_mut(&1).unwrap();
+        stream.opened_at = Instant::now() - Duration::from_micros(start_us + wake_us);
+        idle_timers(stream);
+        open_rate_cap(stream);
+        present(&mut plane, sequence, capture_us);
+        let (captured, _, _, timestamp_us) = pump_once(&mut pipeline, &mut runtime, &mut plane);
+        assert!(captured);
+        output.push(timestamp_us);
+    }
+    let intervals: Vec<_> = output.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(intervals, [8_334, 8_335, 33_334]);
+}
+
+#[cfg(feature = "submitted-extensions")]
+#[test]
 fn submitted_resources_pick_up_presentations_between_timer_slots() {
     let (mut pipeline, mut runtime, mut plane) = submitted_extension_stream();
     let stream = pipeline.streams.get_mut(&1).unwrap();
