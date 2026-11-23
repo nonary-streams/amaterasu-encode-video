@@ -380,15 +380,26 @@ impl Stream {
             self.minimum_fps_target
         }
     }
+    /// Video assigns the output clock and sequence when it feeds capture
+    /// resources to a negotiated encoder. Capture owns the presentation sequence.
+    fn submitted_resources(&self) -> bool {
+        self.frame_path == FramePath::Generic && self.submitted_extension
+    }
+
+    fn paced_resources(&self) -> bool {
+        self.submitted_resources() && self.presentation.is_active()
+    }
+
     /// A repeat resubmits owned CPU pixels, or re-reads the latest DMA-BUF
     /// presentation once the GPU path has delivered one.
     fn has_repeat_source(&self) -> bool {
         self.last_pixels.is_some()
-            || (self.frame_path == FramePath::DmaBuf && self.last_output_at.is_some())
+            || ((self.frame_path == FramePath::DmaBuf || self.paced_resources())
+                && self.last_output_at.is_some())
     }
 
     fn record_repeat_deadline(&mut self, now: Instant, repeated: bool, submitted: bool) {
-        if !self.provider.uses_periodic_capture() {
+        if !self.provider.uses_periodic_capture() && !self.paced_resources() {
             return;
         }
         let period = Duration::from_secs_f64(1.0 / self.repeat_rate());
@@ -400,7 +411,7 @@ impl Stream {
         }
     }
     fn repeat_due(&self, now: Instant) -> bool {
-        if self.provider.uses_periodic_capture() {
+        if self.provider.uses_periodic_capture() || self.paced_resources() {
             return self.has_repeat_source()
                 && self.next_repeat_at.is_some_and(|deadline| now >= deadline);
         }
@@ -441,16 +452,20 @@ impl Stream {
         Some((timestamp_us, sequence))
     }
 
-    /// Asks the capture provider for its newest presentation on the DMA-BUF
-    /// path and reports whether this tick is presentation-paced.
+    /// Observe capture cadence where the frame path reports the accepted presentation.
     fn observe_presentation(&mut self, plane: &mut dyn Plane) -> Result<bool, &'static str> {
-        if self.frame_path != FramePath::DmaBuf {
+        let submitted = self.submitted_resources();
+        if self.frame_path != FramePath::DmaBuf && !submitted {
             self.presentation.deactivate();
             return Ok(false);
         }
         let capture = self.capture.expect("running streams retain their capture");
-        let query = plane.latest_presentation(self.provider, capture)?;
-        Ok(self.presentation.observe(query))
+        let query = plane.latest_presentation(self.provider, capture);
+        if submitted {
+            Ok(self.presentation.observe_submitted(query))
+        } else {
+            Ok(self.presentation.observe(query?))
+        }
     }
 
     /// A presentation-paced read is due for new content: a newer presentation
@@ -1792,6 +1807,8 @@ fn pump(
     } else {
         stream.repeat_due(now)
     };
+    // Only fresh presentations carry a new capture time. Timer probes and
+    // keepalive repeats advance on the stream clock.
     let frame_clock = if trigger == CaptureTrigger::Presentation {
         let presented_us = stream
             .presentation
@@ -1855,6 +1872,12 @@ fn pump(
                     || progress.capture_frame_count == 0)
             {
                 stream.capture_event_ready = true;
+            }
+            if trigger == CaptureTrigger::Timer
+                && progress.submitted
+                && let Some(reason) = stream.presentation.confirm_timer_fallback()
+            {
+                stream.report_presentation_timer_fallback(reason);
             }
             stream.timing.record(&progress);
             stream

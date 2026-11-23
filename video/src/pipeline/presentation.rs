@@ -40,8 +40,14 @@ pub(super) struct PresentationDelivery {
     pub submitted: bool,
 }
 
+enum TimerFallback {
+    AwaitingFrame(&'static str),
+    Reported,
+}
+
 #[derive(Default)]
 pub(super) struct PresentationPacing {
+    timer_fallback: Option<TimerFallback>,
     /// The latest pump tick paced this stream by presentations.
     active: bool,
     /// Newest presentation actually accepted by the encoder.
@@ -70,6 +76,40 @@ pub(super) struct PresentationPacing {
 }
 
 impl PresentationPacing {
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Submitted-resource capture can read a frame on its timer even when
+    /// the provider cannot report a presentation. Retry the optional query
+    /// on the next pump and report the fallback once a timer read succeeds.
+    pub(super) fn observe_submitted(
+        &mut self,
+        query: Result<PresentationQuery, &'static str>,
+    ) -> bool {
+        let reason = match query {
+            Ok(PresentationQuery::Unavailable) => "presentation_unsupported",
+            Ok(query) => {
+                self.timer_fallback = None;
+                return self.observe(query);
+            }
+            Err(reason) => reason,
+        };
+        self.timer_fallback
+            .get_or_insert(TimerFallback::AwaitingFrame(reason));
+        self.pending = None;
+        self.clock = None;
+        self.observe(PresentationQuery::Unavailable)
+    }
+
+    pub(super) fn confirm_timer_fallback(&mut self) -> Option<&'static str> {
+        let Some(TimerFallback::AwaitingFrame(reason)) = self.timer_fallback else {
+            return None;
+        };
+        self.timer_fallback = Some(TimerFallback::Reported);
+        Some(reason)
+    }
+
     /// Records one presentation query and returns whether this tick is
     /// presentation-paced. A newer presentation replaces an undelivered one,
     /// which counts as coalesced.

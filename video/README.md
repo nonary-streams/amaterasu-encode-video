@@ -116,7 +116,8 @@ re-read the latest presentation, which the provider may satisfy with cached reus
 Status counts delivered presentations in `dmabuf_frames.fresh` and
 `dmabuf_frames.reused`.
 
-Pacing on the DMA-BUF path depends on the vkms table. A table that advertises
+The DMA-BUF encoder path and negotiated submitted-resource encoders can use
+the capture provider's presentation table. A table that advertises
 capture minor 5 and is at least `CAPTURE_API_V1_5_SIZE` bytes is paced by
 presentations; a smaller or older table keeps the PipeWire periodic 1/fps timer.
 Presentation pacing works as follows on every module tick:
@@ -139,13 +140,17 @@ Presentation pacing works as follows on every module tick:
   so a source that has not presented yet still produces a first frame;
 - encoder backpressure drops a delivered presentation like a busy CPU frame; the
   next presentation or keepalive repeat replaces it;
-- fresh pushes are stamped from the presentation timestamp, mapped onto the
-  stream clock, so variable (VRR) cadence survives. A provider timestamp of
+- fresh pushes use the capture presentation timestamp on the stream clock,
+  including when video submits resources to a negotiated encoder. Worker wake
+  timing can vary while successive capture presentations stay evenly spaced.
+  A provider timestamp of
   zero, one that regresses, one more than a frame ahead of its observation, or
   one more than 200 ms behind re-anchors the mapping. Output timestamps stay
-  strictly monotonic; repeats use the stream clock;
-- `MEDIA_UNSUPPORTED` from the query returns the stream to timer pacing, and any
-  other query failure is a capture failure.
+  strictly monotonic. Repeats use the current stream time.
+- `MEDIA_UNSUPPORTED` returns the stream to timer pacing. Submitted-resource
+  encoders also use the timer after a failed presentation query and report the
+  fallback when they accept a timer-driven frame. The DMA-BUF encoder path
+  reports other query failures as capture failures.
 
 Status reports `pacing` (`presentation` or `timer`, for every stream) and
 `presentation_pacing` with `fresh_pushes`, `repeats`, `coalesced`, and

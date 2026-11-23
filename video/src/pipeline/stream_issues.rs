@@ -143,6 +143,23 @@ fn with_cause(issue: StreamIssue, dependency: Option<LifecycleLayer>) -> StreamI
 }
 
 impl Stream {
+    pub(super) fn report_presentation_timer_fallback(&mut self, reason: &'static str) {
+        let issue = StreamIssue::demoted(
+            self.issues.operation.clone(),
+            LifecycleLayer::EncodeVideo,
+            stage_name(self.stage),
+            "presentation_timing_unavailable",
+            "timer_pacing",
+        )
+        .caused_by(LifecycleLayer::Capture)
+        .because(reason);
+        eprintln!(
+            "amaterasu video operation={} stage={} code={} reason={} fallback=timer_pacing",
+            issue.operation, issue.phase, issue.code, reason
+        );
+        self.issues.push(issue);
+    }
+
     /// Keep the provider's own short code as the reason for the next ending
     /// report, where the cleanup code is this service's coarser summary.
     pub(super) fn note_provider_code(&mut self, code: &str) {
