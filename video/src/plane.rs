@@ -113,6 +113,7 @@ pub struct Progress {
     /// The capture provider delivered cached pixels for this scheduled slot.
     /// This is only known when the provider exposes a v1.2-or-newer freshness tail.
     pub capture_reused: bool,
+    pub capture_started_host_us: Option<u64>,
     /// Source timestamp and local observation of a fresh WGC frame. `None`
     /// means freshness is unavailable or no new source frame arrived; encoder
     /// backpressure does not clear observed arrival.
@@ -1210,6 +1211,9 @@ impl Plane for NativePlane {
     }
 
     fn pump(&mut self, input: Pump<'_>) -> Result<Progress, &'static str> {
+        let capture_started_host_us = input
+            .capture_due
+            .then(amaterasu_media::host_monotonic_micros);
         if let Some(binding) = &self.gpu_processor
             && !self.gpu_bypassed.contains(&input.video)
             && let Some(metadata) = frame_processor::hdr_metadata(binding, input.video)?
@@ -1257,6 +1261,7 @@ impl Plane for NativePlane {
         }
         if processing {
             let progress = self.deliver_processed(&input)?;
+            self.record_capture_start(&input, &progress, capture_started_host_us);
             let Some(binding) = self.encoders.get(&self.active_encoder) else {
                 // A resource-consumer encoder publishes its own units through
                 // its source session, exactly as for unprocessed frames.
@@ -1292,17 +1297,18 @@ impl Plane for NativePlane {
             }
             .map_err(|_| "encoder_interface")?;
             let progress = processor.pump(capture, encoder, &input)?;
-            self.adopt_provider_processing_start(&input, &progress);
+            self.record_capture_start(&input, &progress, capture_started_host_us);
             return self.receive_packets(encoder, &input, progress);
         }
         // SAFETY: configured services promise these layouts; bindings remain live.
         if input.frame_path == FramePath::Generic {
             let progress = self.deliver_generic(&input)?;
             if input.configuration.extension_profile.is_some() {
+                self.record_capture_start(&input, &progress, capture_started_host_us);
                 self.pump_source(input.video, input.encoder, false)?;
                 return Ok(progress);
             }
-            self.adopt_provider_processing_start(&input, &progress);
+            self.record_capture_start(&input, &progress, capture_started_host_us);
             let encoder = unsafe {
                 self.encoders
                     .get(&self.active_encoder)
@@ -1317,7 +1323,7 @@ impl Plane for NativePlane {
                 return Err("processor_requires_cpu");
             }
             let progress = self.deliver_dmabuf(&input)?;
-            self.adopt_provider_processing_start(&input, &progress);
+            self.record_capture_start(&input, &progress, capture_started_host_us);
             let encoder_api = unsafe {
                 self.encoders
                     .get(&self.active_encoder)
@@ -1422,6 +1428,7 @@ impl Plane for NativePlane {
         } else {
             progress
         };
+        self.record_capture_start(&input, &progress, capture_started_host_us);
         self.receive_packets(encoder_api, &input, progress)
     }
 
@@ -1769,12 +1776,32 @@ impl NativePlane {
         dmabuf::deliver(capture, encoder, input, !input.capture_due)
     }
 
-    /// Report processing from when the capture provider began handling the
-    /// presentation actually submitted, when it supplies that time. Runs before
-    /// this pump polls encoded output, so the provider start precedes freezing.
-    /// Providers without capture v1.12 keep the pipeline's provisional start.
-    fn adopt_provider_processing_start(&self, input: &Pump<'_>, progress: &Progress) {
-        let (true, Some(presentation)) = (progress.submitted, progress.dmabuf_presentation) else {
+    /// Associate capture timing with the exact submission before polling output.
+    fn record_capture_start(&self, input: &Pump<'_>, progress: &Progress, fallback: Option<u64>) {
+        if !progress.submitted {
+            return;
+        }
+        let sequence = progress.submitted_source_sequence.unwrap_or(input.sequence);
+        if progress.capture_reused
+            || progress.repeat_attempted
+            || progress.dmabuf_fresh == Some(false)
+        {
+            if let Ok(mut queues) = self.queues.try_lock() {
+                queues.cancel_processing(input.video, sequence);
+            }
+            return;
+        }
+        let Some(started) = progress
+            .capture_started_host_us
+            .or(fallback)
+            .filter(|start| *start != 0)
+        else {
+            return;
+        };
+        if let Ok(mut queues) = self.queues.try_lock() {
+            queues.ensure_processing_start(input.video, sequence, started);
+        }
+        let Some(presentation) = progress.dmabuf_presentation else {
             return;
         };
         let Some(binding) = self.captures.get(&input.provider) else {
@@ -1794,7 +1821,7 @@ impl NativePlane {
             )
         };
         if let (Ok(Some(started)), Ok(mut queues)) = (provider, self.queues.try_lock()) {
-            queues.adopt_processing_start(input.video, input.sequence, started);
+            queues.adopt_processing_start(input.video, sequence, started);
         }
     }
 

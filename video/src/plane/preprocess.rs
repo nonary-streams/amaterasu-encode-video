@@ -100,11 +100,13 @@ impl Drop for Converter {
 
 struct Job {
     video: u64,
+    capture_started_host_us: u64,
     configuration: Configuration,
     source: OwnedFrame,
 }
 struct Prepared {
     video: u64,
+    capture_started_host_us: u64,
     pixels: OwnedFrame,
     conversion_us: u64,
 }
@@ -174,6 +176,7 @@ impl Processor {
                         let pixels = converter.as_mut().map_err(|error| *error)?.convert(&job)?;
                         Ok(Prepared {
                             video: job.video,
+                            capture_started_host_us: job.capture_started_host_us,
                             pixels,
                             conversion_us: elapsed_micros(started),
                         })
@@ -254,6 +257,7 @@ impl Processor {
                 });
                 let prepared = self.pending.take().unwrap();
                 progress.preprocessing_us = prepared.conversion_us;
+                progress.capture_started_host_us = Some(prepared.capture_started_host_us);
                 progress.owned_frame = Some(prepared.pixels);
                 self.outstanding = false;
             }
@@ -269,6 +273,7 @@ impl Processor {
                 write: copy_frame,
             };
             let started = Instant::now();
+            let capture_started_host_us = amaterasu_media::host_monotonic_micros();
             // SAFETY: request is a live stack allocation until the synchronous
             // provider call returns; the callback copies borrowed pixels.
             let result = unsafe { (capture.read_frame)(capture.base.context, input.capture, sink) };
@@ -287,6 +292,7 @@ impl Processor {
                     .unwrap()
                     .try_send(Job {
                         video: input.video,
+                        capture_started_host_us,
                         configuration: input.configuration.clone(),
                         source,
                     })
