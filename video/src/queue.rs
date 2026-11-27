@@ -125,6 +125,7 @@ pub struct UnitSelection {
 }
 
 struct Unit {
+    processing_started_host_us: u64,
     access_unit_id: u64,
     submission_id: u64,
     timestamp_us: u64,
@@ -305,11 +306,10 @@ impl Queues {
     /// # Safety
     /// The encoder owns initialized chunk bytes throughout this synchronous call.
     pub unsafe fn push_unit_chunk(&mut self, id: u64, chunk: &EncoderOutputChunk) -> Status {
-        let Some(queue) = self
-            .streams
-            .get_mut(&id)
-            .and_then(|s| s.negotiated.as_mut())
-        else {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return MEDIA_CLOSED;
+        };
+        let Some(queue) = stream.negotiated.as_mut() else {
             return MEDIA_CLOSED;
         };
         if queue.eos_queued {
@@ -386,6 +386,7 @@ impl Queues {
         if eos {
             queue.eos_queued = true;
             queue.ready.push_back(Unit {
+                processing_started_host_us: 0,
                 access_unit_id: chunk.access_unit_id,
                 submission_id: chunk.submission_id,
                 timestamp_us: chunk.timestamp_us,
@@ -396,6 +397,14 @@ impl Queues {
             return STATUS_OK;
         }
         let unit = queue.current.get_or_insert_with(|| Unit {
+            processing_started_host_us: stream
+                .processing_starts
+                .remove(&chunk.submission_id)
+                .filter(|&(_, generation)| {
+                    generation != u64::MAX
+                        && generation == self.processing_generation.load(Ordering::Relaxed)
+                })
+                .map_or(0, |(start, _)| start),
             access_unit_id: chunk.access_unit_id,
             submission_id: chunk.submission_id,
             timestamp_us: chunk.timestamp_us,
@@ -424,6 +433,18 @@ impl Queues {
         owner: &str,
         id: u64,
         sink: NegotiatedVideoUnitSink,
+    ) -> Status {
+        // SAFETY: the caller guarantees a synchronous sink and queue-owned bytes.
+        self.deliver_unit(owner, id, |unit, _| unsafe {
+            (sink.write)(sink.context, unit)
+        })
+    }
+
+    pub fn deliver_unit(
+        &mut self,
+        owner: &str,
+        id: u64,
+        write: impl FnOnce(&NegotiatedVideoUnit, u64) -> Status,
     ) -> Status {
         let Some(queue) = self
             .streams
@@ -466,7 +487,7 @@ impl Queues {
             data: BorrowedBytes::new(&unit.bytes),
         };
         // SAFETY: queue retains header and bytes during this synchronous callback.
-        let status = unsafe { (sink.write)(sink.context, &header) };
+        let status = write(&header, unit.processing_started_host_us);
         if status == STATUS_OK {
             queue.eos_accepted = unit.flags == VIDEO_UNIT_END_OF_STREAM;
             queue.bytes -= unit.bytes.len();
@@ -532,6 +553,20 @@ impl Queues {
             while stream.processing_starts.len() > MAX_PENDING_TIMESTAMPS {
                 stream.processing_starts.pop_first();
             }
+        }
+    }
+
+    /// Add the local capture timestamp only if the current generation did not
+    /// already record a start before entering the capture provider.
+    pub fn ensure_processing_start(&mut self, id: u64, sequence: u64, started_host_us: u64) {
+        let generation = self.processing_generation.load(Ordering::Relaxed);
+        let already_started = self
+            .streams
+            .get(&id)
+            .and_then(|stream| stream.processing_starts.get(&sequence))
+            .is_some_and(|&(_, recorded_generation)| recorded_generation == generation);
+        if !already_started {
+            self.start_processing(id, sequence, started_host_us);
         }
     }
 

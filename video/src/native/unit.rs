@@ -1,6 +1,9 @@
 //! Typed negotiated-unit delivery over the video module's owned queue.
 use crate::queue::Queues;
-use amaterasu_media::{MEDIA_BUSY, MEDIA_UNSUPPORTED, NegotiatedVideoApi, NegotiatedVideoUnitSink};
+use amaterasu_media::{
+    MEDIA_BUSY, MEDIA_UNSUPPORTED, NegotiatedVideoApi, NegotiatedVideoApiV1_1,
+    NegotiatedVideoUnitSink, TimedVideoUnitSink,
+};
 use amaterasu_module_sdk::abi::*;
 use std::{
     ffi::c_void,
@@ -29,7 +32,7 @@ impl Factory {
 }
 
 struct Binding {
-    api: NegotiatedVideoApi,
+    api: NegotiatedVideoApiV1_1,
     queues: Arc<Mutex<Queues>>,
     owner: String,
 }
@@ -56,8 +59,8 @@ unsafe extern "C" fn bind(
         let query = unsafe { &*query };
         if !query.header.supports::<NativeInterfaceQuery>()
             || query.interface_major != 1
-            || query.min_minor > 0
-            || query.min_size as usize > size_of::<NegotiatedVideoApi>()
+            || query.min_minor > 1
+            || query.min_size as usize > size_of::<NegotiatedVideoApiV1_1>()
         {
             return MEDIA_UNSUPPORTED;
         }
@@ -71,26 +74,29 @@ unsafe extern "C" fn bind(
         // SAFETY: factory remains registered until all bindings retire.
         let factory = unsafe { &*context.cast::<Factory>() };
         let mut binding = Box::new(Binding {
-            api: NegotiatedVideoApi {
-                base: NativeInterface {
-                    header: AbiHeader {
-                        size: size_of::<NegotiatedVideoApi>() as u32,
-                        major: 1,
-                        minor: 0,
+            api: NegotiatedVideoApiV1_1 {
+                base: NegotiatedVideoApi {
+                    base: NativeInterface {
+                        header: AbiHeader {
+                            size: size_of::<NegotiatedVideoApiV1_1>() as u32,
+                            major: 1,
+                            minor: 1,
+                        },
+                        context: std::ptr::null_mut(),
+                        release: Some(release),
                     },
-                    context: std::ptr::null_mut(),
-                    release: Some(release),
+                    receive,
                 },
-                receive,
+                receive_timed,
             },
             queues: factory.queues.clone(),
             owner,
         });
-        binding.api.base.context = (&mut *binding as *mut Binding).cast();
+        binding.api.base.base.context = (&mut *binding as *mut Binding).cast();
         let binding = Box::into_raw(binding);
         // SAFETY: table belongs to the transferred binding until release.
         unsafe {
-            *output = &(*binding).api.base;
+            *output = &(*binding).api.base.base;
         }
         STATUS_OK
     }))
@@ -111,6 +117,33 @@ unsafe extern "C" fn receive(
     stream: u64,
     sink: NegotiatedVideoUnitSink,
 ) -> Status {
+    // SAFETY: runtime retains the binding, and sink borrows unit bytes synchronously.
+    unsafe {
+        with_queues(context, |queues, owner| {
+            queues.receive_unit(owner, stream, sink)
+        })
+    }
+}
+
+unsafe extern "C" fn receive_timed(
+    context: *mut c_void,
+    stream: u64,
+    sink: TimedVideoUnitSink,
+) -> Status {
+    // SAFETY: sink and binding stay live until the synchronous delivery returns.
+    unsafe {
+        with_queues(context, |queues, owner| {
+            queues.deliver_unit(owner, stream, |unit, start| {
+                (sink.write)(sink.context, unit, start)
+            })
+        })
+    }
+}
+
+unsafe fn with_queues(
+    context: *mut c_void,
+    operation: impl FnOnce(&mut Queues, &str) -> Status,
+) -> Status {
     catch_unwind(AssertUnwindSafe(|| {
         if context.is_null() {
             return STATUS_INVALID_ARGUMENT;
@@ -120,8 +153,7 @@ unsafe extern "C" fn receive(
         let Ok(mut queues) = binding.queues.try_lock() else {
             return MEDIA_BUSY;
         };
-        // SAFETY: sink obeys the synchronous, non-reentrant contract.
-        unsafe { queues.receive_unit(&binding.owner, stream, sink) }
+        operation(&mut queues, &binding.owner)
     }))
     .unwrap_or(STATUS_INTERNAL_ERROR)
 }
@@ -183,7 +215,17 @@ mod tests {
             framing,
             bytes: BorrowedBytes::new(&data),
         };
+        guard.start_processing(8, chunk.submission_id, 9000);
+        assert!(guard.adopt_processing_start(8, chunk.submission_id, 4000));
         assert_eq!(unsafe { guard.push_unit_chunk(8, &chunk) }, STATUS_OK);
+        guard.cancel_processing(8, chunk.submission_id);
+        assert_eq!(
+            guard.deliver_unit("alice", 8, |_, start| {
+                assert_eq!(start, 4000);
+                MEDIA_BUSY
+            }),
+            MEDIA_BUSY
+        );
         drop(guard);
         let factory = Factory::new(queues);
         let query = NativeInterfaceQuery {

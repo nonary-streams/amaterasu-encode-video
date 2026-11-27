@@ -1709,11 +1709,10 @@ fn pump(
     };
     // Record before entering the capture callback: some encoders return output
     // during this same pump. This clock is distinct from presentation pacing.
-    // Only the direct DMA-BUF path guarantees that capture and submission
-    // occur in this same pump. Deferred CPU preprocessing and source-owned
-    // providers need to supply their own timing rather than guessing here.
+    // Direct DMA-BUF and submitted extension resources can publish in this
+    // pump. Deferred processors and source-owned providers supply their timing.
     let capture_start_recorded =
-        stream.frame_path == FramePath::DmaBuf && (capture_due || repeat_due);
+        (stream.frame_path == FramePath::DmaBuf || stream.submitted_resources()) && capture_due;
     if capture_start_recorded {
         record_processing_start(queues, generation, id, sequence);
     }

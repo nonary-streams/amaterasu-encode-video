@@ -70,7 +70,7 @@ impl FramingProvider for Framer {
         let shards = u32::try_from(
             bytes
                 .len()
-                .checked_add(8)
+                .checked_add(limits.frame_header_bytes())
                 .ok_or(STATUS_INVALID_ARGUMENT)?
                 .div_ceil((limits.packet_size - 16) as usize),
         )
