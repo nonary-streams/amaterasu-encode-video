@@ -789,6 +789,18 @@ impl Configuration {
         Ok(())
     }
 
+    fn maximum_bitrate(&self) -> u32 {
+        if self
+            .extension_profile
+            .as_ref()
+            .is_some_and(|profile| profile.is_valid())
+        {
+            amaterasu_media::VIDEO_EXTENSION_MAX_BITRATE_BPS
+        } else {
+            1_000_000_000
+        }
+    }
+
     pub fn validate_source(&self) -> bool {
         // Source encoders bypass capture frame inspection, so they cannot be
         // used with an explicitly selected processing policy.
@@ -809,7 +821,7 @@ impl Configuration {
             && self.height.is_multiple_of(2)
             && (1..=1000).contains(&self.fps)
             && self.valid_fps_milli(1000)
-            && (1..=1_000_000_000).contains(&self.bitrate)
+            && (1..=self.maximum_bitrate()).contains(&self.bitrate)
             && self.max_reference_frames <= 16
             && self.slices_per_frame >= 1
             && self.color_mode.is_default()
@@ -833,7 +845,7 @@ impl Configuration {
             && self.height.is_multiple_of(2)
             && (1..=1000).contains(&self.fps)
             && self.valid_fps_milli(1000)
-            && (100_000..=1_000_000_000).contains(&self.bitrate)
+            && (100_000..=self.maximum_bitrate()).contains(&self.bitrate)
             && self.max_reference_frames <= 16
             && self.slices_per_frame >= 1
             && self.amd_av1_latency_mode == AmdAv1LatencyMode::Auto
@@ -1972,6 +1984,33 @@ mod tests {
             Err("invalid_video_settings")
         );
     }
+    #[test]
+    fn extension_bitrate_limit_does_not_expand_standard_codecs() {
+        let mut config: Configuration = serde_json::from_value(
+            json!({"width":1920,"height":1080,"fps":116,"bitrate":1_000_000_000u32}),
+        )
+        .unwrap();
+        assert!(config.validate() && config.validate_source());
+        config.bitrate = 1_000_000_001;
+        assert!(!config.validate() && !config.validate_source());
+        config.extension_profile = Some(
+            serde_json::from_value(json!({
+                "codec":{"namespace_id":1,"value":4,"schema":1},
+                "framing":{"namespace_id":1,"value":2,"schema":1},
+                "wire_selector":3,"payload_type":99,"encoding_name":"PYROWAVE"
+            }))
+            .unwrap(),
+        );
+        assert!(config.validate() && config.validate_source());
+        config.bitrate = 4_000_000_000;
+        assert!(config.validate() && config.validate_source());
+        config.bitrate = 4_000_000_001;
+        assert!(!config.validate() && !config.validate_source());
+        config.extension_profile.as_mut().unwrap().wire_selector = 0;
+        config.bitrate = 1_000_000_001;
+        assert!(!config.validate() && !config.validate_source());
+    }
+
     #[test]
     fn source_validation_allows_standard_sdr_codecs_and_rejects_unhandled_depth() {
         for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
