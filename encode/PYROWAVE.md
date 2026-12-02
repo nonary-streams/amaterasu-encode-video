@@ -45,15 +45,13 @@ path. It accepts CPU BGRA8/NV12 with CPU upload and supports SDR only.
 
 ## Build and selection
 
-The native C API/bitstream are pinned to upstream
-`186f0393b77f7755953b5ecde994bb1cec2e4155` (API 0.6.0). API version alone does
-not identify the bitstream. The dependency helper verifies archive SHA-256,
-checks C ABI layouts, applies the small Amaterasu import-ownership/retirement/
-GPU-probe patch, and builds with one worker. Vulkan import failure must preserve
-caller FD ownership; successful import consumes only a private duplicate. The
-patch also flushes Granite's queued commands before waiting for GPU retirement.
-Unpatched libraries lack the required private import contract and fail GPU
-startup. No upstream codec syntax or shader is changed.
+The native C library is pinned to upstream `a32b05e03d70826b19d4d11ff74fe166ed74371b`
+(API 1.0.0) and its matching Granite backend. The frozen v1 bitstream retains
+the GameStream compatibility identifier `186f0393`. The dependency helper verifies
+archive hashes and C ABI layouts, then applies native integration and shader
+patches in `scripts/pyrowave/v1`. These preserve import ownership, GPU retirement,
+negotiated color conversion and encoder quality. The provider requires the
+private import and GPU-probe entry points.
 
 ```sh
 python3 scripts/build_pyrowave.py
@@ -71,7 +69,7 @@ Trusted startup settings select an absolute native library path:
 {
   "enabled": true,
   "pyrowave": {
-    "library_path": "/absolute/worktree/native-deps/pyrowave/build/libpyrowave-shared.so.0.6.0",
+    "library_path": "/absolute/worktree/native-deps/pyrowave/build/libpyrowave-shared.so.1.0.0",
     "gpu_only": true
   }
 }
@@ -191,14 +189,14 @@ existing output; it never creates a display or installs a helper.
 
 ```sh
 cargo test --locked --offline -p amaterasu-encode --features pyrowave-gpu
-AMATERASU_PYROWAVE_LIBRARY="$PWD/native-deps/pyrowave/build/libpyrowave-shared.so.0.6.0" \
+AMATERASU_PYROWAVE_LIBRARY="$PWD/native-deps/pyrowave/build/libpyrowave-shared.so.1.0.0" \
   cargo test --locked --offline -p amaterasu-encode --features pyrowave-gpu-tests \
   gpu_roundtrip -- --ignored --nocapture
 AMATERASU_CAPTURE_LIBRARY="$PWD/target/capture-sdk/debug/libamaterasu_capture_vkms.so" \
   cargo test --locked --offline -p amaterasu-encode --features pyrowave-gpu \
   independent_capture_library -- --ignored
 AMATERASU_CAPTURE_LIBRARY="$PWD/target/capture-sdk/debug/libamaterasu_capture_vkms.so" \
-AMATERASU_PYROWAVE_LIBRARY="$PWD/native-deps/pyrowave/build/libpyrowave-shared.so.0.6.0" \
+AMATERASU_PYROWAVE_LIBRARY="$PWD/native-deps/pyrowave/build/libpyrowave-shared.so.1.0.0" \
 AMATERASU_FRAME_HELPER=/operator/approved/guarded-helper \
 AMATERASU_CAPTURE_OUTPUT=kwin:Virtual-1 \
   cargo test --locked --offline -p amaterasu-encode --features pyrowave-gpu \

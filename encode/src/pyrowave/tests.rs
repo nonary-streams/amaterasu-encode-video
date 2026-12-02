@@ -223,7 +223,7 @@ unsafe extern "C" fn release(_: *mut c_void, _: *const FrameDescriptor) {
 }
 
 #[test]
-#[ignore = "requires pinned PyroWave 0.6 library and a supported Vulkan GPU"]
+#[ignore = "requires pinned PyroWave 1.0 library and a supported Vulkan GPU"]
 fn registered_pyrowave_encoder_roundtrips_frames_and_retires_sessions() {
     let path = PathBuf::from(
         std::env::var_os("AMATERASU_PYROWAVE_LIBRARY")

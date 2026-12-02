@@ -1,4 +1,4 @@
-//! The pinned PyroWave 0.6 C ABI. Vulkan objects never cross the plugin boundary.
+//! The pinned PyroWave 1.0 C ABI. Vulkan objects never cross the plugin boundary.
 use super::color::OutputColor;
 #[cfg(feature = "pyrowave-gpu")]
 use super::session::Configuration;
@@ -102,7 +102,7 @@ impl Runtime {
                     .map_err(|_| "pyrowave_api_unavailable")?;
             let (mut major, mut minor, mut patch) = (0, 0, 0);
             version(&mut major, &mut minor, &mut patch);
-            if (major, minor, patch) != (0, 6, 0) {
+            if (major, minor, patch) != (1, 0, 0) {
                 return Err("pyrowave_api_mismatch");
             }
             macro_rules! symbol {
@@ -117,7 +117,7 @@ impl Runtime {
                 destroy_device: symbol!("pyrowave_device_destroy"),
                 create_encoder: symbol!("pyrowave_encoder_create"),
                 destroy_encoder: symbol!("pyrowave_encoder_destroy"),
-                encode: symbol!("pyrowave_encoder_encode_cpu_synchronous"),
+                encode: symbol!("pyrowave_encoder_encode_cpu"),
                 count: symbol!("pyrowave_encoder_compute_num_packets"),
                 raw_bitstream: symbol!("pyrowave_encoder_get_mapped_raw_bitstream"),
                 packetize: symbol!("pyrowave_encoder_packetize"),
@@ -465,7 +465,7 @@ impl Runtime {
             fragment_path: bool,
         }
         let device = self.device.lock().unwrap();
-        // SAFETY: the library is live and exact 0.6 ABI is checked on load.
+        // SAFETY: the library is live and exact 1.0 ABI is checked on load.
         unsafe {
             let create: libloading::Symbol<
                 unsafe extern "C" fn(*const DecoderInfo, *mut Handle) -> i32,
