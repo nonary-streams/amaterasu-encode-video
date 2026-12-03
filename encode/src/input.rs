@@ -29,7 +29,15 @@ pub struct InputSupport {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DmaBufImportSupport {
     formats: BTreeMap<u32, FormatSupport>,
+    pub hdr_to_sdr: bool,
 }
+
+pub(crate) const RGB10_DMABUF_FOURCCS: [u32; 4] = [
+    u32::from_le_bytes(*b"XR30"),
+    u32::from_le_bytes(*b"AR30"),
+    u32::from_le_bytes(*b"XB30"),
+    u32::from_le_bytes(*b"AB30"),
+];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct FormatSupport {
@@ -131,6 +139,8 @@ mod dmabuf {
         /// The producer's lease is retained until this frame's encoded output
         /// or a joined shutdown, so imports need not block on source reads.
         pub source_retained: bool,
+        /// Interpret the imported RGB10 image as PQ/BT.2020 and convert to SDR.
+        pub tone_map_hdr: bool,
     }
 
     impl DmaBufInput {
@@ -166,6 +176,7 @@ mod dmabuf {
                 modifier: frame.modifier,
                 planes,
                 source_retained: false,
+                tone_map_hdr: false,
             })
         }
     }

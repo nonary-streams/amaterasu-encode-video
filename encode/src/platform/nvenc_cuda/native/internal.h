@@ -203,6 +203,7 @@ struct am_gl_pass {
     GLint rows[2];
     GLint ten_bit;
     GLint image_fit;
+    GLint tone_map_primaries;
 };
 
 /* GPU RGB -> NV12 converter owned by one encoder. The EGL context is current
@@ -215,6 +216,7 @@ struct am_converter {
     EGLint context_priority;
     /* Set only once every entry of `gl` was resolved. */
     int gl_loaded;
+    uint32_t color_primaries;
     struct am_gl_api gl;
     struct am_gl_pass luma_pass;
     struct am_gl_pass chroma_pass;

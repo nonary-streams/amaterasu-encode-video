@@ -1453,7 +1453,14 @@ impl Session {
         } else {
             DMABUF_COLOR_SRGB
         };
-        if frame.color != expected_color || !import.supports(frame.fourcc, frame.modifier) {
+        let tone_map_hdr = !self.config.is_hdr()
+            && import.hdr_to_sdr
+            && frame.color == DMABUF_COLOR_BT2020_PQ
+            && frame.plane_count == 1
+            && crate::input::RGB10_DMABUF_FOURCCS.contains(&frame.fourcc);
+        if (frame.color != expected_color && !tone_map_hdr)
+            || !import.supports(frame.fourcc, frame.modifier)
+        {
             return MEDIA_UNSUPPORTED;
         }
         match self.backend.has_gpu_submit_capacity() {
@@ -1475,6 +1482,7 @@ impl Session {
         // A retained lease is released only with this frame's encoded output
         // or after the backend joins shutdown, both after its GPU reads.
         input.source_retained = lease.is_some();
+        input.tone_map_hdr = tone_map_hdr;
         let retained = if let Some(lease) = lease {
             if !provider_release_capacity_available() {
                 return MEDIA_BUSY;
