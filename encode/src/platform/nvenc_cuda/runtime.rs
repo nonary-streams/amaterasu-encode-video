@@ -139,7 +139,7 @@ struct NativeDmaBuf {
     offsets: [u32; MAX_PLANES],
     pitches: [u32; MAX_PLANES],
     source_retained: u32,
-    reserved: u32,
+    tone_map_hdr: u32,
 }
 
 impl NativeDmaBuf {
@@ -158,7 +158,7 @@ impl NativeDmaBuf {
             offsets: [0; MAX_PLANES],
             pitches: [0; MAX_PLANES],
             source_retained: u32::from(frame.source_retained),
-            reserved: 0,
+            tone_map_hdr: u32::from(frame.tone_map_hdr),
         };
         for (index, plane) in frame.planes.iter().enumerate() {
             native.plane_fds[index] = plane.fd.as_raw_fd();
@@ -571,16 +571,9 @@ impl Encoder {
 
     fn import_support(&self, hdr: bool) -> Option<Arc<DmaBufImportSupport>> {
         let mut support = DmaBufImportSupport::default();
+        support.hdr_to_sdr = !hdr;
         for fourcc in IMPORT_FOURCCS {
-            if hdr
-                && ![
-                    u32::from_le_bytes(*b"XR30"),
-                    u32::from_le_bytes(*b"AR30"),
-                    u32::from_le_bytes(*b"XB30"),
-                    u32::from_le_bytes(*b"AB30"),
-                ]
-                .contains(&fourcc)
-            {
+            if hdr && !crate::input::RGB10_DMABUF_FOURCCS.contains(&fourcc) {
                 continue;
             }
             let mut modifiers = [0u64; MAX_MODIFIERS_PER_FORMAT];
@@ -1126,10 +1119,12 @@ mod tests {
                 },
             ],
             source_retained: true,
+            tone_map_hdr: true,
         };
         let mut native = NativeDmaBuf::borrow(&frame).unwrap();
         assert_eq!(native.plane_count, 2);
         assert_eq!(native.source_retained, 1);
+        assert_eq!(native.tone_map_hdr, 1);
         assert_eq!(native.plane_fds[0], plane_fd);
         assert_eq!(native.fence_fds[..2], [kept_fd, moved_fd]);
         assert_eq!(native.plane_fds[2..], [-1, -1]);

@@ -146,7 +146,7 @@ struct am_nvcuda_dmabuf {
      * encoded output or a joined shutdown. Encode completion then orders the
      * import's source reads, so the import queues them instead of blocking. */
     uint32_t source_retained;
-    uint32_t reserved;
+    uint32_t tone_map_hdr;
 };
 
 #define AM_NVCUDA_SLOTS 2u

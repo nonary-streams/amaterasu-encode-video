@@ -488,6 +488,16 @@ impl GbmBuffer {
     }
 
     fn allocate_size(width: u32, height: u32) -> Self {
+        Self::allocate_rgb(
+            width,
+            height,
+            TOP_XRGB,
+            BOTTOM_XRGB,
+            u32::from_le_bytes(*b"XR24"),
+        )
+    }
+
+    fn allocate_rgb(width: u32, height: u32, top: u32, bottom: u32, fourcc: u32) -> Self {
         let node = std::env::var("AMATERASU_TEST_RENDER_NODE")
             .unwrap_or_else(|_| "/dev/dri/renderD128".into());
         let node = CString::new(node).unwrap();
@@ -506,9 +516,9 @@ impl GbmBuffer {
                 node.as_ptr(),
                 width,
                 height,
-                TOP_XRGB,
-                BOTTOM_XRGB,
-                u32::from_le_bytes(*b"XR24"),
+                top,
+                bottom,
+                fourcc,
                 &mut buffer,
             )
         };
@@ -543,6 +553,92 @@ impl Drop for GbmBuffer {
     fn drop(&mut self) {
         // SAFETY: releases the record allocated in `allocate` exactly once.
         unsafe { amaterasu_nvcuda_test_release_gbm(&mut self.0) };
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA NVENC and a ten-bit GBM render target"]
+fn nvenc_cuda_gpu_tone_maps_leased_pq_frames_for_sdr_clients() {
+    let codec = Codec::Hevc;
+    let mode = ColorMode::Bt709Limited;
+    let description = published()
+        .into_iter()
+        .find(|entry| entry.codec == codec.token())
+        .expect("no NVENC HEVC encoder");
+    let mut sessions = Sessions::new(true);
+    let opened = sessions
+        .open(
+            "gpu-test",
+            description.identity,
+            configuration(codec, mode),
+            None,
+            false,
+        )
+        .unwrap();
+    let id = opened["session_id"].as_u64().unwrap();
+    let fourcc = u32::from_le_bytes(*b"AR30");
+    // Full-range PQ code 594 is approximately 203 nits (HDR reference white).
+    let white = (594 << 20) | (594 << 10) | 594;
+    let buffer = GbmBuffer::allocate_rgb(WIDTH, HEIGHT, 0, white, fourcc);
+    let mut frame = buffer.frame(1);
+    frame.fourcc = fourcc;
+    frame.color = DMABUF_COLOR_BT2020_PQ;
+    let counted = CountedLease {
+        references: std::cell::Cell::new(0),
+        peak: std::cell::Cell::new(0),
+    };
+    let lease = DmaBufFrameLease {
+        frame,
+        context: std::ptr::from_ref(&counted).cast_mut().cast(),
+        retain: Some(counted_retain),
+        release: Some(counted_release),
+    };
+    // SAFETY: the owned GBM allocation and callback state outlive encoding.
+    assert_eq!(
+        unsafe { sessions.submit_dmabuf_leased("gpu-test", id, &lease, 1) },
+        STATUS_OK
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sessions.drain("gpu-test", id) == MEDIA_BUSY {
+        assert!(Instant::now() < deadline);
+    }
+    let mut packets: Vec<(u32, Vec<u8>)> = Vec::new();
+    let sink = PacketSink {
+        context: (&mut packets as *mut Vec<(u32, Vec<u8>)>).cast(),
+        write: collect_packet,
+    };
+    while !packets
+        .iter()
+        .any(|(flags, _)| flags & FLAG_END_OF_STREAM != 0)
+    {
+        // SAFETY: the sink and callback state are live through this call.
+        let status = unsafe { sessions.receive("gpu-test", id, sink) };
+        assert!(
+            matches!(status, STATUS_OK | MEDIA_PENDING),
+            "receive {status}"
+        );
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(counted.peak.get(), 1);
+    assert_eq!(counted.references.get(), 0);
+    let path = stream_file(
+        codec,
+        "pq-to-sdr",
+        packets
+            .into_iter()
+            .filter_map(|(flags, bytes)| (flags & FLAG_END_OF_STREAM == 0).then_some(bytes)),
+    );
+    assert_stream_signal(codec, mode, &probe(codec, &path));
+    let decoded = decode(codec, &path);
+    assert_eq!(decoded.len(), 1);
+    std::fs::remove_file(path).unwrap();
+    let black = region_mean(&decoded[0], 32, 128);
+    let white = region_mean(&decoded[0], HEIGHT - 128, HEIGHT - 32);
+    assert!((14.0..=18.0).contains(&black[0]), "{black:?}");
+    assert!((219.0..=229.0).contains(&white[0]), "{white:?}");
+    for chroma in black[1..].iter().chain(&white[1..]) {
+        assert!((126.0..=130.0).contains(chroma), "{black:?}, {white:?}");
     }
 }
 

@@ -31,10 +31,40 @@ static const char vertex_source[] =
 
 /* Output row y reads source row y: GL texture row 0, framebuffer row 0 and
  * CUDA array row 0 are all the first row in memory, so no flip is needed. */
+/* PQ EOTF from BT.2100. Map linear luminance into a 100-nit SDR signal
+ * with a continuous shoulder above 58.5 SDR nits. Compress out-of-gamut
+ * RGB toward neutral at the same luminance before applying inverse BT.1886. */
+#define AM_TONE_MAP_HDR \
+    "uniform int tone_map_primaries;\n" \
+    "vec3 tone_map_pq(vec3 pq) {\n" \
+    "    vec3 p = pow(clamp(pq, 0.0, 1.0), vec3(32.0 / 2523.0));\n" \
+    "    vec3 linear2020 = 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) /\n" \
+    "        (2413.0 / 128.0 - (2392.0 / 128.0) * p), vec3(16384.0 / 2610.0));\n" \
+    "    float y = dot(linear2020, vec3(0.2627, 0.6780, 0.0593));\n" \
+    "    const float slope = 0.0083802, knee = 0.585;\n" \
+    "    float above_knee = max(y - knee / slope, 0.0);\n" \
+    "    float mapped = min(y * slope, knee) +\n" \
+    "        (1.0 - knee) * above_knee / (above_knee + (1.0 - knee) / slope);\n" \
+    "    mat3 gamut = tone_map_primaries == 6 ? mat3(\n" \
+    "         1.776134, -0.161376, -0.015881,\n" \
+    "        -0.687821,  1.187315, -0.095931,\n" \
+    "        -0.088313, -0.025940,  1.111812) : mat3(\n" \
+    "         1.660491, -0.124550, -0.018151,\n" \
+    "        -0.587641,  1.132900, -0.100579,\n" \
+    "        -0.072850, -0.008349,  1.118730);\n" \
+    "    vec3 sdr = gamut * linear2020 * (mapped / max(y, 1e-6));\n" \
+    "    float hi = max(sdr.r, max(sdr.g, sdr.b));\n" \
+    "    float lo = min(sdr.r, min(sdr.g, sdr.b));\n" \
+    "    float saturation = min(1.0, min((1.0 - mapped) / max(hi - mapped, 1e-6),\n" \
+    "                                    mapped / max(mapped - lo, 1e-6)));\n" \
+    "    return pow(clamp(mix(vec3(mapped), sdr, saturation), 0.0, 1.0), vec3(1.0 / 2.4));\n" \
+    "}\n"
+
 /* Sample output pixels through the complete fitted source rectangle. */
 #define AM_IMAGE_SAMPLE \
+    AM_TONE_MAP_HDR \
     "uniform vec4 image_fit;\n" \
-    "vec3 image_rgb(ivec2 p) {\n" \
+    "vec3 sample_rgb(ivec2 p) {\n" \
     "    ivec2 q = p - ivec2(image_fit.xy);\n" \
     "    ivec2 fit = ivec2(image_fit.zw), size = textureSize(source, 0);\n" \
     "    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, fit))) return vec3(0);\n" \
@@ -46,6 +76,10 @@ static const char vertex_source[] =
     "    vec2 weight = fract(at);\n" \
     "    return mix(mix(texelFetch(source, lo, 0).rgb, texelFetch(source, ivec2(hi.x, lo.y), 0).rgb, weight.x),\n" \
     "               mix(texelFetch(source, ivec2(lo.x, hi.y), 0).rgb, texelFetch(source, hi, 0).rgb, weight.x), weight.y);\n" \
+    "}\n" \
+    "vec3 image_rgb(ivec2 p) {\n" \
+    "    vec3 rgb = sample_rgb(p);\n" \
+    "    return tone_map_primaries == 0 ? rgb : tone_map_pq(rgb);\n" \
     "}\n"
 
 static const char luma_source[] =
@@ -279,9 +313,12 @@ static int build_pass(const struct am_gl_api *gl, const char *fragment_source,
     pass->source = gl->get_uniform_location(program, "source");
     pass->ten_bit = gl->get_uniform_location(program, "ten_bit");
     pass->image_fit = gl->get_uniform_location(program, "image_fit");
+    pass->tone_map_primaries = gl->get_uniform_location(program, "tone_map_primaries");
     pass->rows[0] = gl->get_uniform_location(program, first_row);
     pass->rows[1] = second_row != NULL ? gl->get_uniform_location(program, second_row) : -1;
-    return pass->image_fit >= 0 && pass->ten_bit >= 0 && pass->source >= 0 && pass->rows[0] >= 0 && (second_row == NULL || pass->rows[1] >= 0);
+    return pass->image_fit >= 0 && pass->ten_bit >= 0 && pass->source >= 0 &&
+           pass->tone_map_primaries >= 0 && pass->rows[0] >= 0 &&
+           (second_row == NULL || pass->rows[1] >= 0);
 }
 
 static void set_sampling(const struct am_gl_api *gl) {
@@ -391,6 +428,7 @@ int am_converter_open(struct am_converter *converter, const struct am_driver *dr
     converter->height = settings->height;
     converter->bit_depth = settings->bit_depth;
     converter->chroma_444 = settings->chroma_444;
+    converter->color_primaries = settings->color_primaries;
     memcpy(converter->luma_row, settings->luma_row, sizeof(converter->luma_row));
     memcpy(converter->cb_row, settings->cb_row, sizeof(converter->cb_row));
     memcpy(converter->cr_row, settings->cr_row, sizeof(converter->cr_row));
@@ -488,7 +526,8 @@ void am_converter_close(struct am_converter *converter) {
 
 static void draw_pass(const struct am_converter *converter, const struct am_gl_pass *pass,
                       GLuint framebuffer, uint32_t width, uint32_t height,
-                      const float *first_row, const float *second_row, GLuint source, const float fit[4]) {
+                      const float *first_row, const float *second_row, GLuint source,
+                      const float fit[4], GLint tone_map_primaries) {
     const struct am_gl_api *gl = &converter->gl;
     gl->bind_framebuffer(GL_FRAMEBUFFER, framebuffer);
     gl->viewport(0, 0, (GLsizei)width, (GLsizei)height);
@@ -497,6 +536,7 @@ static void draw_pass(const struct am_converter *converter, const struct am_gl_p
     gl->bind_texture(GL_TEXTURE_2D, source);
     gl->uniform1i(pass->source, 0);
     gl->uniform1i(pass->ten_bit, converter->bit_depth == 10);
+    gl->uniform1i(pass->tone_map_primaries, tone_map_primaries);
     gl->uniform1i(gl->get_uniform_location(pass->program, "plane_height"), (GLint)converter->height);
     gl->uniform4fv(pass->image_fit, 1, fit);
     gl->uniform4fv(pass->rows[0], 1, first_row);
@@ -508,18 +548,19 @@ static void draw_pass(const struct am_converter *converter, const struct am_gl_p
 }
 
 static int convert_texture(struct am_converter *converter, GLuint source,
-                           uint32_t source_width, uint32_t source_height,
+                           uint32_t source_width, uint32_t source_height, int tone_map_hdr,
                            struct am_nvcuda_status *status) {
     const struct am_gl_api *gl = &converter->gl;
     int rectangle[4];
     am_image_fit(source_width, source_height, converter->width, converter->height, rectangle);
     const float fit[4] = {(float)rectangle[0], (float)rectangle[1], (float)rectangle[2], (float)rectangle[3]};
+    const GLint tone_map_primaries = tone_map_hdr ? (GLint)converter->color_primaries : 0;
     draw_pass(converter, &converter->luma_pass, converter->luma_framebuffer, converter->width,
-              converter->height, converter->luma_row, NULL, source, fit);
+              converter->height, converter->luma_row, NULL, source, fit, tone_map_primaries);
     draw_pass(converter, &converter->chroma_pass, converter->chroma_framebuffer,
               converter->chroma_444 ? converter->width : converter->width / 2,
               converter->chroma_444 ? converter->height * 2 : converter->height / 2, converter->cb_row, converter->cr_row,
-              source, fit);
+              source, fit, tone_map_primaries);
     gl->bind_texture(GL_TEXTURE_2D, 0);
     gl->bind_framebuffer(GL_FRAMEBUFFER, 0);
     gl->flush();
@@ -545,7 +586,8 @@ int am_converter_upload_bgra(struct am_converter *converter, const uint8_t *bgra
         am_set_status(status, AM_STAGE_UPLOAD, (int32_t)error);
         return AM_NVCUDA_NATIVE_FAILURE;
     }
-    return convert_texture(converter, converter->upload_texture, converter->width, converter->height, status);
+    return convert_texture(converter, converter->upload_texture, converter->width,
+                           converter->height, 0, status);
 }
 
 /* Bounded CPU wait for a sync_file; used when EGL cannot wait on the GPU. */
@@ -714,7 +756,8 @@ int am_converter_import_dmabuf(struct am_converter *converter, uint32_t slot,
         am_set_status(status, AM_STAGE_IMPORT, (int32_t)error);
         result = AM_NVCUDA_IMPORT_FAILED;
     } else {
-        result = convert_texture(converter, source, frame->width, frame->height, status);
+        result = convert_texture(converter, source, frame->width, frame->height,
+                                 frame->tone_map_hdr != 0, status);
         if (result == AM_NVCUDA_OK && timed) {
             gl->query_counter(converter->timer_queries[slot][1], GL_TIMESTAMP);
             converter->timer_pending[slot] = 1;
